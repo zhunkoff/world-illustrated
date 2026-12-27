@@ -178,7 +178,7 @@ def target_record_payload(plan, commit, checksum, state, production_id, schema):
     }
     if schema == RECORD_SCHEMA:
         payload["plan_sha256"] = deploy.plan_digest(plan)
-    elif schema != 1 or plan.get("schema") == deploy.DELTA_SCHEMA:
+    elif schema != 1 or deploy.is_delta_plan(plan):
         raise ValueError("A legacy release record cannot authenticate an incremental recovery plan")
     return payload
 
@@ -358,7 +358,7 @@ def require_recovery_release(github, remote, backup, plan, production_id, snapsh
     pending = deploy.require_transaction(remote, {None, deploy.transaction_marker(plan)})
     manifest = remote.read(deploy.MANIFEST)
     record, status = snapshot
-    legacy_plan = plan.get("schema") != deploy.DELTA_SCHEMA
+    legacy_plan = not deploy.is_delta_plan(plan)
     if record is None:
         # A matching marker from a deployment predating trusted release records
         # still authenticates its full recovery plan.
@@ -444,13 +444,14 @@ def run_release_operation(github, remote, backup, state, authorize, apply_releas
             raise ValueError("Missing production release record for completed file operation")
         with remote.metrics.phase("verification"):
             require_record_for_completion(github, backup, state, record_id, plan)
-            verify_target_public(backup, state)
+            verify_release_public(remote, backup, plan, state)
             require_same_production(github, production_id, job_name)
             require_record_for_completion(github, backup, state, record_id, plan)
         deploy.finish(remote, backup, state)
         with remote.metrics.phase("finalization"):
             require_same_production(github, production_id, job_name)
             complete_record(github, backup, state, record_id, plan)
+            cleanup_after_release(remote, plan, state)
 
 
 def publish_release(github, remote, site, backup, commit, artifact_digest):
@@ -481,14 +482,41 @@ def resume_release(github, remote, backup, state, record_id):
             pending = deploy.require_transaction(remote, {None, deploy.transaction_marker(plan)})
             if payload["schema"] == 1 and pending is None:
                 github.require_archived_plan(plan)
+            retention_plan = plan.get("schema") == deploy.RETAINED_CSS_SCHEMA
+            status = github.latest_status(record_id) if retention_plan else None
+            completed = status is not None and status["state"] == "success"
         with remote.metrics.phase("verification"):
-            verify_target_public(backup, state)
+            verify_release_public(remote, backup, plan, state, completed=completed)
             require_same_production(github, production_id, job_name)
             require_record_for_completion(github, backup, state, record_id, plan)
-        deploy.finish(remote, backup, state)
+        deploy.finish(remote, backup, state, refresh_retirement=retention_plan and not completed,
+                      allow_missing_retired=completed)
         with remote.metrics.phase("finalization"):
             require_same_production(github, production_id, job_name)
             complete_record(github, backup, state, record_id, plan)
+            cleanup_after_release(remote, plan, state)
+
+
+def cleanup_after_release(remote, plan, state):
+    remote.release_recorded = True
+    try:
+        deploy.cleanup_stylesheets(remote, plan[state][deploy.MANIFEST], remove_empty_assets=(
+            state == "before" and plan.get("schema") == deploy.RETAINED_CSS_SCHEMA
+            and plan["directories"].get("assets") is False))
+    except Exception as error:
+        # The release is already verified and recorded. A subsequent operation
+        # can retry cleanup without restoring the successful release.
+        print(f"::warning::Stylesheet cleanup failed: {error}", flush=True)
+
+
+def verify_release_public(remote, backup, plan, state, *, completed=False):
+    retained = deploy.retained_stylesheets(plan, state)
+    if retained:
+        present = (set(retained) if state == "after" and not completed else
+                   {path for path in retained if remote.read(path) is not None})
+        verify_target_public(backup, state, retained_present=present)
+    else:
+        verify_target_public(backup, state)
 
 
 @dataclass(frozen=True)
@@ -565,6 +593,9 @@ def manifest_files(data, release):
             raise ValueError(f"Unsafe public manifest path: {path!r}")
         if not isinstance(checksum, str) or not deploy.DIGEST.fullmatch(checksum):
             raise ValueError(f"Invalid SHA-256 for {path!r}")
+        version = deploy.stylesheet.path_digest(path)
+        if version is not None and checksum != version:
+            raise ValueError(f"Content-addressed stylesheet checksum differs from its filename: {path!r}")
     return files
 
 
@@ -580,12 +611,17 @@ class Response:
     size: int = 0
     body: bytes | None = None
     error: str | None = None
+    content_type: str | None = None
+    cache_control: str = ""
 
 
-def fetch_public(path, *, include_body=False):
-    url = f"https://{deploy.HOST}/{quote(path, safe='/')}?{urlencode({'integrity': uuid4().hex})}"
-    request = Request(url, headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache",
-                                    "Accept-Encoding": "identity"})
+def fetch_public(path, *, include_body=False, exact=False):
+    headers = {"Accept-Encoding": "identity"}
+    url = f"https://{deploy.HOST}/{quote(path, safe='/')}"
+    if not exact:
+        url += f"?{urlencode({'integrity': uuid4().hex})}"
+        headers.update({"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"})
+    request = Request(url, headers=headers)
     size = 0
     try:
         with build_opener(NoRedirect()).open(request, timeout=30) as response:
@@ -600,10 +636,13 @@ def fetch_public(path, *, include_body=False):
             if length is not None and length != str(size):
                 return Response(None, size=size, error=f"Incomplete HTTP response: expected {length} bytes, read {size}")
             return Response(response.status, checksum.hexdigest(), size,
-                            bytes(body) if body is not None else None)
+                            bytes(body) if body is not None else None,
+                            content_type=response.headers.get_content_type(),
+                            cache_control=", ".join(response.headers.get_all("Cache-Control", [])))
     except HTTPError as error:
         error.close()
-        return Response(error.code)
+        return Response(error.code, content_type=error.headers.get_content_type(),
+                        cache_control=", ".join(error.headers.get_all("Cache-Control", [])))
     except (OSError, HTTPException, URLError) as error:
         return Response(None, size=size, error=str(error))
 
@@ -645,16 +684,28 @@ def checked_manifest(response, release):
     return manifest_files(response.body, release)
 
 
-def fetch_release(path, *, include_body=False):
+def fetch_release(path, *, include_body=False, exact=False):
     # Preserve the deployment smoke check's retries on transient HTTP failures.
     for delay in (1, 2, 4, None):
-        response = fetch_public(path, include_body=include_body)
+        response = fetch_public(path, include_body=include_body, exact=exact)
         if delay is None or response.status not in {None, 408, 429, 500, 502, 503, 504}:
             return response
         time.sleep(delay)
 
 
-def verify_target_public(backup, state, fetch=None):
+def verify_stylesheet(path, checksum, fetch):
+    url = f"/{path}"
+    response = fetch(path, exact=True)
+    if response.status != 200:
+        raise ValueError(f"{url}: {http_problem(response)}")
+    if response.content_type != "text/css":
+        raise ValueError(f"{url}: expected Content-Type text/css, observed {response.content_type}")
+    if response.checksum != checksum:
+        raise ValueError(f"{url}: expected SHA-256 {checksum}, observed {response.checksum}")
+    print(f"Verified stylesheet {url}: HTTP 200, text/css, SHA-256, Cache-Control: {response.cache_control}")
+
+
+def verify_target_public(backup, state, fetch=None, *, retained_present=None):
     if fetch is None:
         fetch = fetch_release
     plan, commit, checksum = target_release(backup, state)
@@ -682,6 +733,22 @@ def verify_target_public(backup, state, fetch=None):
     def check_path(path):
         if expected[path] is None:
             response = fetch(path)
+            version = deploy.immutable_stylesheet(plan, path)
+            if version is not None:
+                if retained_present is not None and path not in retained_present:
+                    return None if response.status == 404 else f"{path}: expected HTTP 404, observed {http_problem(response)}"
+                if retained_present is None and state == "before" and response.status == 404:
+                    return None
+                if response.status != 200:
+                    return f"{path}: expected retained stylesheet, observed {http_problem(response)}"
+                if response.content_type != "text/css":
+                    return f"{path}: expected Content-Type text/css, observed {response.content_type}"
+                if response.checksum != version:
+                    return f"{path}: expected SHA-256 {version}, observed {response.checksum}"
+                # The retired URL must still work for browsers using old HTML.
+                # A cache-busting probe alone cannot establish that property.
+                verify_stylesheet(path, version, fetch)
+                return None
             if response.status != 404:
                 return f"{path}: expected HTTP 404, observed {http_problem(response)}"
             return None
@@ -693,6 +760,9 @@ def verify_target_public(backup, state, fetch=None):
         for problem in pool.map(check_path, sorted(paths)):
             if problem:
                 raise ValueError(problem)
+    stylesheet_path = deploy.plan_stylesheet(plan, state)
+    if stylesheet_path is not None and deploy.stylesheet.path_digest(stylesheet_path) is not None:
+        verify_stylesheet(stylesheet_path, expected[stylesheet_path], fetch)
     verify_manifest()
 
 

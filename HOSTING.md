@@ -21,6 +21,15 @@ Sprinthost terminates HTTPS in front of Apache, so the redirect checks its
 `X-Forwarded-Proto` header. The Let's Encrypt wildcard certificate covers the
 apex and `www` names and is renewed automatically by the hosting service.
 
+## Content-addressed stylesheets
+
+Each stylesheet version is served at `/assets/site.<sha256>.css`, with its
+full content hash in the filename. The standard static-file cache policy is
+compatible with these immutable paths. Deployment and recovery preserve
+inactive versions for at least 90 days after retirement and clean up eligible
+files under the production operation lock. See the [deployment and recovery
+procedure](DEPLOYMENT.md#stylesheet-retention-and-cleanup).
+
 ## Deployment
 
 - Build with `BASE_PATH=/` (the default) and publish the contents of `dist/`

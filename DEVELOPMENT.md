@@ -42,6 +42,12 @@ of `dist/` in the web server's document root. Opening `/` redirects to the
 English catalog at `/en/`. The Russian catalog is at `/ru/`. The check command
 verifies the root redirect, local links, both versions of each guide, the SVGs,
 the one-page A4 PDFs, and the SEO metadata and crawl files.
+Every HTML page links to `assets/site.<sha256>.css` under its configured base
+path, where the filename contains the full SHA-256 of the emitted CSS bytes.
+A clean build contains one active stylesheet. The check requires one
+unconditional link to its exact URL on every generated HTML page and rejects
+unexpected HTML files and base URL overrides. Published content-addressed CSS
+is immutable and supports normal browser caching.
 
 See [production hosting](HOSTING.md) for the document root and server
 configuration and [production deployment and recovery](DEPLOYMENT.md) for the
@@ -121,8 +127,9 @@ The `reproducibility` recipe compares the validated root-path `dist/` with five
 independent clean builds in temporary directories under `build/`:
 
 - An unchanged source copy, comparing every public file's SHA-256.
-- A CSS-only change, checking that only the stylesheet and any content-hash
-  stylesheet references change.
+- A CSS-only change, checking that the previous stylesheet path disappears
+  from the build artifact, a new hash-named stylesheet appears and every HTML
+  page changes only its stylesheet URL.
 - A visible test mark added to a guide sampled in the current catalog previews, checking its
   affected PDF, SVG and PNG files and the two catalog previews, while verifying
   the remaining file hashes and document and instance identities.
