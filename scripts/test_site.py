@@ -1,6 +1,8 @@
-"""Regression checks for the generated SEO metadata and crawl files."""
+"""Regression checks for generated pages, SEO metadata and crawl files."""
 
+from base64 import b64encode
 from dataclasses import replace
+from hashlib import sha256, sha384, sha512
 from pathlib import Path
 import struct
 import tempfile
@@ -11,7 +13,7 @@ import zlib
 
 from PIL import Image
 
-from scripts import site
+from scripts import site, stylesheet
 
 
 class SeoValidationTests(unittest.TestCase):
@@ -41,7 +43,7 @@ class SeoValidationTests(unittest.TestCase):
         return self.output / site.page_route(language, guide) / "index.html"
 
     def html(self, language, guide):
-        return site.page("", language, "", guide)
+        return site.page("", language, "", guide, stylesheet="/" + stylesheet.versioned_path("a" * 64))
 
     def validate_html(self, language, guide, html):
         path = self.page_path(language, guide)
@@ -66,7 +68,9 @@ class SeoValidationTests(unittest.TestCase):
             "https://world-illustrated.com/en/example/", "https://world-illustrated.com/ru/example/",
         })
         site.check_crawl_files(self.output, pages)
-        self.validate_html("ru", self.guide, site.page("", "ru", "/preview", self.guide))
+        self.validate_html("ru", self.guide, site.page(
+            "", "ru", "/preview", self.guide, stylesheet="/preview/" + stylesheet.versioned_path("a" * 64),
+        ))
 
     def test_generator_regression_with_wrong_canonical(self):
         metadata = site.page_metadata("ru", self.guide)
@@ -256,6 +260,163 @@ class SeoValidationTests(unittest.TestCase):
                 preview.write_bytes(image)
                 with self.assertRaisesRegex(ValueError, "invalid PNG preview"):
                     self.validate_html("en", self.guide, self.html("en", self.guide))
+
+
+class StylesheetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "site").mkdir()
+        self.source = self.root / "site" / "site.css"
+        self.build = self.root / "build"
+        self.build.mkdir()
+        self.output = self.root / "dist"
+        self.guides = site.read_guides()
+
+    @staticmethod
+    def build_artwork(guide, language, work, destination, env):
+        for extension in ("pdf", "svg"):
+            (destination / guide.filename(language, extension)).touch()
+        Image.new("RGB", (1, 1)).save(destination / guide.filename(language, "png"))
+
+    @staticmethod
+    def build_preview(guides, language, work, destination, env):
+        Image.new("RGB", (1, 1)).save(destination / "catalog.png")
+
+    def build_site(self, base, css):
+        self.source.write_bytes(css)
+        with (patch.object(site, "ROOT", self.root), patch.object(site, "BUILD", self.build),
+              patch.object(site, "DIST", self.output), patch.object(site, "build_artwork", self.build_artwork),
+              patch.object(site, "build_catalog_preview", self.build_preview),
+              patch.object(site, "check_artwork")):
+            site.build(self.guides, base)
+        css_path = stylesheet.versioned_path(sha256(css).hexdigest())
+        self.assertEqual((self.output / css_path).read_bytes(), css)
+        self.assertEqual(list((self.output / "assets").glob("*.css")), [self.output / css_path])
+        expected = f"{base}/{css_path}"
+        pages = {}
+        for path in self.output.rglob("*.html"):
+            links = site.PageLinks(path.read_text(encoding="utf-8"), path)
+            self.assertEqual(links.stylesheets, [expected])
+            pages[path.relative_to(self.output)] = links.stylesheets[0]
+        self.assertEqual(len(pages), 1 + 2 * (1 + len(self.guides)))
+        return pages
+
+    def test_build_versions_all_pages_with_exact_css_bytes(self):
+        original = b"body { color: black; }\r\n"
+        changed = original + b"/* changed */\n"
+        for base in ("", "/preview"):
+            with self.subTest(base=base):
+                first = self.build_site(base, original)
+                self.assertEqual(first, self.build_site(base, original))
+                second = self.build_site(base, changed)
+                self.assertEqual(first.keys(), second.keys())
+                for path in first:
+                    self.assertNotEqual(first[path], second[path])
+
+    def test_validation_requires_actual_versioned_stylesheet_link(self):
+        css = b"body { color: black; }"
+        for base in ("", "/preview"):
+            self.build_site(base, css)
+            css_path = stylesheet.versioned_path(sha256(css).hexdigest())
+            expected = f"{base}/{css_path}"
+            link = f'<link rel="stylesheet" href="{expected}">'
+            # Cover the redirect, both catalogs and representative localized guides.
+            routes = ["", *site.published_routes(self.guides[:1])]
+            for route in routes:
+                path = self.output / route / "index.html"
+                html = path.read_text(encoding="utf-8")
+                for replacement in (
+                    "", link.replace(css_path, stylesheet.LEGACY_PATH),
+                    link.replace(css_path, f"{stylesheet.LEGACY_PATH}?v={sha256(css).hexdigest()}"),
+                    link.replace(sha256(css).hexdigest(), "0" * 64),
+                    link.replace('rel="stylesheet"', 'rel="preload"'),
+                    link.replace('rel="stylesheet"', 'rel="stylesheet\u00a0preload"'),
+                    link.replace('rel="stylesheet"', 'rel="\u00a0stylesheet"'),
+                    link.replace('rel="stylesheet"', 'rel="stylesheet" disabled'),
+                    link.replace('rel="stylesheet"', 'rel="alternate stylesheet" title="Other"'),
+                    link.replace('rel="stylesheet"', 'rel="stylesheet" media="not all"'),
+                    link.replace('rel="stylesheet"', 'rel="stylesheet" media="\u00a0all\u00a0"'),
+                    link.replace('rel="stylesheet"', 'rel="stylesheet" type="text/plain"'),
+                    link.replace('rel="stylesheet"', 'rel="stylesheet" type="text/css\u00a0"'),
+                    link.replace('rel="stylesheet"', 'rel="stylesheet" onload="this.disabled=true"'),
+                    link + link, f"<!-- {link} -->",
+                ):
+                    with self.subTest(base=base, route=route, replacement=replacement):
+                        path.write_text(html.replace(link, replacement), encoding="utf-8")
+                        with patch.object(site, "check_artwork"):
+                            with self.assertRaisesRegex(ValueError, "expected exactly one unconditional stylesheet link"):
+                                site.validate(self.output, self.guides, base)
+                # HTML's ASCII whitespace is valid in these attributes.
+                ascii_whitespace = link.replace('rel="stylesheet"',
+                                                'rel=" \tstylesheet\n " media="\t all " type=" text/css\f"')
+                path.write_text(html.replace(link, ascii_whitespace), encoding="utf-8")
+                with patch.object(site, "check_artwork"):
+                    site.validate(self.output, self.guides, base)
+                path.write_text(html.replace("<head>", '<head>\n  <base href="https://example.invalid/">'),
+                                encoding="utf-8")
+                with patch.object(site, "check_artwork"):
+                    with self.assertRaisesRegex(ValueError, "unexpected base href"):
+                        site.validate(self.output, self.guides, base)
+                path.write_text(html, encoding="utf-8")
+            # The validator must use the emitted file even when the source differs.
+            (self.output / css_path).write_bytes(css + b"\n")
+            with self.assertRaisesRegex(ValueError, "stylesheet SHA-256 does not match its filename"):
+                site.validate(self.output, self.guides, base)
+
+    def test_validation_checks_stylesheet_integrity_when_supplied(self):
+        css = b"body { color: black; }"
+        valid = "sha256-" + b64encode(sha256(css).digest()).decode("ascii")
+        invalid = "sha256-" + b64encode(sha256(b"unrelated CSS").digest()).decode("ascii")
+        valid_sha384 = "sha384-" + b64encode(sha384(css).digest()).decode("ascii")
+        valid_sha512 = "sha512-" + b64encode(sha512(css).digest()).decode("ascii")
+        invalid_sha512 = "sha512-" + b64encode(sha512(b"unrelated CSS").digest()).decode("ascii")
+        for base in ("", "/preview"):
+            self.build_site(base, css)
+            path = self.output / "en/index.html"
+            html = path.read_text(encoding="utf-8")
+            for value in (invalid, "", f"{valid} {invalid_sha512}"):
+                with self.subTest(base=base, integrity=value):
+                    path.write_text(html.replace('rel="stylesheet"', f'rel="stylesheet" integrity="{value}"'))
+                    with patch.object(site, "check_artwork"):
+                        with self.assertRaisesRegex(ValueError, "expected stylesheet integrity"):
+                            site.validate(self.output, self.guides, base)
+            for value in (valid, valid_sha384, f"{invalid} {valid}", f"{invalid} {valid_sha512}"):
+                with self.subTest(base=base, integrity=value):
+                    path.write_text(html.replace('rel="stylesheet"', f'rel="stylesheet" integrity="{value}"'))
+                    with patch.object(site, "check_artwork"):
+                        site.validate(self.output, self.guides, base)
+
+    def test_validation_rejects_multiple_stylesheet_versions(self):
+        self.build_site("", b"old CSS")
+        other = b"other CSS"
+        version = stylesheet.versioned_path(sha256(other).hexdigest())
+        for name in (version, version.removesuffix(".css") + ".CSS", version.replace("site.", "Site.")):
+            with self.subTest(name=name):
+                extra = self.output / name
+                extra.write_bytes(other)
+                with self.assertRaisesRegex(ValueError, "exactly one active content-addressed stylesheet"):
+                    site.validate(self.output, self.guides, "")
+                extra.unlink()
+
+    def test_validation_rejects_invalid_stylesheet_filename(self):
+        css = b"body { color: black; }"
+        self.build_site("", css)
+        path = self.output / stylesheet.versioned_path(sha256(css).hexdigest())
+        path.rename(self.output / "assets/site.short.css")
+        with self.assertRaisesRegex(ValueError, "Invalid content-addressed stylesheet filename"):
+            site.validate(self.output, self.guides, "")
+
+    def test_validation_rejects_unexpected_html_pages(self):
+        for base in ("", "/preview"):
+            with self.subTest(base=base):
+                self.build_site(base, b"body { color: black; }")
+                extra = self.output / "en/orphan/index.html"
+                extra.parent.mkdir()
+                extra.write_text('<link rel="stylesheet" href="/assets/site.css">', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unexpected HTML pages: en/orphan/index.html"):
+                    site.validate(self.output, self.guides, base)
 
 
 if __name__ == "__main__":

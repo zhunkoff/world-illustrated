@@ -1,6 +1,8 @@
 """Exercise deployment and interrupted recovery in a disposable SFTP tree."""
 
 import contextlib
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -11,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts import deploy_site as deploy
+from scripts import deploy_site as deploy, stylesheet
 from scripts import production_integrity as integrity
 
 
@@ -101,6 +103,9 @@ class DeploymentTests(unittest.TestCase):
         self.backup2 = self.directory / "backup2"
         self.digest1 = deploy.digest(deploy.release(deploy.file_map(self.first), self.first_commit))
         self.digest2 = deploy.digest(deploy.release(deploy.file_map(self.second), self.second_commit))
+        public_fetch = patch.object(integrity, "fetch_public", side_effect=self.fetch_local_public)
+        public_fetch.start()
+        self.addCleanup(public_fetch.stop)
 
     def create_site(self, name, extra):
         site = self.directory / name
@@ -109,6 +114,21 @@ class DeploymentTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(f"{name}: {path}".encode())
         return site
+
+    def make_versioned(self, site):
+        legacy = site / stylesheet.LEGACY_PATH
+        path = stylesheet.versioned_path(deploy.digest(legacy.read_bytes()))
+        legacy.rename(site / path)
+        for html in site.rglob("*.html"):
+            html.write_bytes(html.read_bytes() + f'<link rel="stylesheet" href="/{path}">'.encode())
+        return path
+
+    def versioned_pair(self):
+        first = self.make_versioned(self.first)
+        second = self.make_versioned(self.second)
+        self.digest1 = deploy.digest(deploy.release(deploy.file_map(self.first), self.first_commit))
+        self.digest2 = deploy.digest(deploy.release(deploy.file_map(self.second), self.second_commit))
+        return first, second
 
     def prepare_first(self):
         deploy.prepare(self.remote, self.first, self.backup1, self.first_commit, self.digest1, "101", "1")
@@ -314,13 +334,9 @@ class DeploymentTests(unittest.TestCase):
         self.prepare_second()
         self.publish_second()
         checks = []
-
-        def fetch(path, *, include_body=False):
+        def fetch(path, *, include_body=False, exact=False):
             checks.append(path)
-            relative = f"{path}index.html" if not path or path.endswith("/") else path
-            data = self.remote.read(relative)
-            return (integrity.Response(404) if data is None else
-                    integrity.Response(200, deploy.digest(data), len(data), data if include_body else None))
+            return self.fetch_local_public(path, include_body=include_body, exact=exact)
 
         integrity.verify_target_public(self.backup2, "after", fetch)
         self.assertEqual(set(checks), {deploy.MANIFEST, "", "en/", "ru/", self.obsolete, self.new_file, "assets/site.css"})
@@ -359,14 +375,10 @@ class DeploymentTests(unittest.TestCase):
             statuses[identifier] = {"state": "success", "environment": body["environment"]}
             return statuses[identifier]
 
-        def fetch(path, *, include_body=False):
+        def fetch(path, *, include_body=False, exact=False):
             self.assertIsNotNone(self.remote.read(deploy.OPERATION_LOCK))
             self.assertIsNotNone(self.remote.read(deploy.PENDING))
-            relative = f"{path}index.html" if not path or path.endswith("/") else path
-            data = self.remote.read(relative)
-            if data is None:
-                return integrity.Response(404)
-            return integrity.Response(200, deploy.digest(data), len(data), data if include_body else None)
+            return self.fetch_local_public(path, include_body=include_body, exact=exact)
 
         github.api.side_effect = api
         integrity.prepare_release(github, self.remote, self.second, self.backup2,
@@ -405,6 +417,521 @@ class DeploymentTests(unittest.TestCase):
                                       self.second_commit, self.digest2)
         self.assert_release(self.first, self.first_commit)
         github.api.assert_not_called()
+
+    def test_public_verification_checks_versioned_css_even_when_unchanged(self):
+        first, _ = self.versioned_pair()
+        self.publish_first()
+        checksum = deploy.digest(deploy.release(deploy.file_map(self.first), self.second_commit))
+        deploy.prepare(self.remote, self.first, self.backup2, self.second_commit, checksum, "102", "1")
+        # A reused active CSS is checked even when it needs no backup or upload.
+        (self.root / first).write_bytes(b"corrupted active stylesheet")
+        with self.assertRaisesRegex(ValueError, "remote state changed after backup"):
+            deploy.publish(self.remote, self.first, self.backup2, self.second_commit, checksum)
+        self.assertIsNone(self.remote.read(deploy.PENDING))
+        (self.root / first).write_bytes((self.first / first).read_bytes())
+        deploy.publish(self.remote, self.first, self.backup2, self.second_commit, checksum)
+        plan, contents = deploy.load_backup(self.backup2)
+        self.assertNotIn(first, deploy.affected_paths(plan))
+        self.assertNotIn(first, contents)
+
+        def fetch(path, *, include_body=False, exact=False):
+            response = self.fetch_local_public(path, include_body=include_body, exact=exact)
+            if exact:
+                self.assertEqual(path, first)
+                return replace(response, checksum="0" * 64)
+            return response
+
+        with self.assertRaisesRegex(ValueError, "expected SHA-256"):
+            integrity.verify_target_public(self.backup2, "after", fetch)
+        self.assertIsNotNone(self.remote.read(deploy.PENDING))
+
+    def test_release_checks_exact_retired_stylesheet_url_during_publication_and_recovery(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        self.prepare_second()
+        github, records, statuses = self.recorded_github(self.backup1)
+
+        def unavailable_exact_url(retired):
+            def fetch(path, *, include_body=False, exact=False):
+                if path == retired and exact:
+                    return integrity.Response(404)
+                return self.fetch_local_public(path, include_body=include_body, exact=exact)
+            return fetch
+
+        with patch.object(integrity, "fetch_public", side_effect=unavailable_exact_url(first)):
+            with self.assertRaisesRegex(ValueError, f"/{first}: HTTP 404"):
+                integrity.publish_release(github, self.remote, self.second, self.backup2,
+                                          self.second_commit, self.digest2)
+        self.assertIsNotNone(self.remote.read(deploy.PENDING))
+        with patch.object(integrity, "fetch_public", side_effect=unavailable_exact_url(second)):
+            with self.assertRaisesRegex(ValueError, f"/{second}: HTTP 404"):
+                integrity.restore_release(github, self.remote, self.backup2)
+        self.assertIsNotNone(self.remote.read(deploy.PENDING))
+        integrity.restore_release(github, self.remote, self.backup2)
+        self.assert_release(self.first, self.first_commit)
+        self.assertEqual(statuses[records[-1]["id"]]["state"], "success")
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {second})
+
+    def test_versioned_css_retention_cleanup_and_rollback_after_expiry(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        self.prepare_second()
+        plan, contents = deploy.load_backup(self.backup2)
+        self.assertEqual(plan["schema"], deploy.RETAINED_CSS_SCHEMA)
+        self.assertEqual(contents[first], (self.first / first).read_bytes())
+        self.assertIsNone(contents[second])
+        self.assertIsNone(plan["after"][first])
+        self.assertIsNone(plan["before"][second])
+        github, records, statuses = self.recorded_github(self.backup1)
+        original_rename = self.remote.rename
+
+        def verify_order(source, destination, **kwargs):
+            if destination.name == "index.html":
+                self.assertEqual(self.remote.read(second), (self.second / second).read_bytes())
+            return original_rename(source, destination, **kwargs)
+
+        with patch.object(self.remote, "rename", side_effect=verify_order):
+            integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        self.assert_release(self.second, self.second_commit)
+        self.assertEqual(self.remote.read(first), contents[first])
+        self.assertNotIn(first, deploy.previous_files(self.remote.read(deploy.MANIFEST)))
+        def incorrect_retained_type(path, *, include_body=False, exact=False):
+            response = self.fetch_local_public(path, include_body=include_body, exact=exact)
+            return replace(response, content_type="text/html") if path == first else response
+
+        with self.assertRaisesRegex(ValueError, "expected Content-Type text/css"):
+            integrity.verify_target_public(self.backup2, "after", incorrect_retained_type)
+        _, entries = deploy.read_retention(self.remote)
+        self.assertEqual(set(entries), {first})
+        retired = datetime.fromisoformat(entries[first])
+        with self.remote.operation_lock():
+            deploy.cleanup_stylesheets(self.remote, self.digest2, now=retired + timedelta(days=90, microseconds=-1))
+            self.assertEqual(self.remote.read(first), contents[first])
+            deploy.cleanup_stylesheets(self.remote, self.digest2, now=retired + timedelta(days=90))
+            self.assertIsNone(self.remote.read(first))
+        self.assertEqual(deploy.read_retention(self.remote)[1], {})
+
+        def verify_restore_order(source, destination, **kwargs):
+            if destination.name == "index.html":
+                self.assertEqual(self.remote.read(first), contents[first])
+            return original_rename(source, destination, **kwargs)
+
+        with patch.object(self.remote, "rename", side_effect=verify_restore_order):
+            integrity.restore_release(github, self.remote, self.backup2)
+        self.assert_release(self.first, self.first_commit)
+        self.assertEqual(self.remote.read(second), (self.second / second).read_bytes())
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {second})
+        self.assertEqual(statuses[records[-1]["id"]]["state"], "success")
+
+    def test_interrupted_versioned_publish_retains_installed_css_and_reuses_it(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        self.prepare_second()
+        github, _, _ = self.recorded_github(self.backup1)
+        self.sftp.fail_at = str(self.root / "en/index.html")
+        with self.assertRaises(OSError):
+            integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        self.assertEqual(self.remote.read(first), (self.first / first).read_bytes())
+        self.assertEqual(self.remote.read(second), (self.second / second).read_bytes())
+        self.assertTrue(self.remote.read(deploy.PENDING))
+        with self.remote.operation_lock():
+            with self.assertRaisesRegex(ValueError, "Production transaction does not match"):
+                deploy.cleanup_stylesheets(self.remote, self.digest1)
+        self.sftp.fail_at = None
+        integrity.restore_release(github, self.remote, self.backup2)
+        self.assert_release(self.first, self.first_commit)
+        _, entries = deploy.read_retention(self.remote)
+        self.assertEqual(set(entries), {second})
+
+        with patch.object(self.remote, "rename", wraps=self.remote.rename) as rename:
+            integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        self.assertFalse(any(str(call.args[1]).endswith(second) for call in rename.call_args_list))
+        self.assert_release(self.second, self.second_commit)
+        _, entries = deploy.read_retention(self.remote)
+        self.assertEqual(set(entries), {first})
+        # Simulate the retention time passing while A is inactive, then
+        # reactivate A and retire it again. Its new period starts at retirement.
+        raw, entries = deploy.read_retention(self.remote)
+        entries[first] = (datetime.now(timezone.utc) - timedelta(days=89)).isoformat()
+        original_retirement = entries[first]
+        self.remote.write_retention(raw, entries)
+        integrity.restore_release(github, self.remote, self.backup2)
+        self.assertNotIn(first, deploy.read_retention(self.remote)[1])
+        integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        _, entries = deploy.read_retention(self.remote)
+        self.assertGreater(datetime.fromisoformat(entries[first]), datetime.fromisoformat(original_retirement))
+
+    def test_content_addressed_path_conflicts_block_publication(self):
+        _, second = self.versioned_pair()
+        self.publish_first()
+        (self.root / second).write_bytes(b"incorrect bytes")
+        with self.assertRaisesRegex(ValueError, "Existing content-addressed stylesheet differs"):
+            self.prepare_second()
+        self.assertFalse(self.backup2.exists())
+        (self.root / second).unlink()
+        self.prepare_second()
+        (self.root / second).write_bytes(b"incorrect bytes")
+        with self.assertRaisesRegex(ValueError, "remote state changed after backup"):
+            self.publish_second()
+        self.assertEqual(self.remote.read(second), b"incorrect bytes")
+        self.assert_release(self.first, self.first_commit)
+
+    def test_manifest_and_artifact_reject_noncanonical_additional_stylesheet_version(self):
+        self.versioned_pair()
+        data = b"extra version"
+        version = stylesheet.versioned_path(deploy.digest(data))
+        checksums = {path: deploy.digest(content) for path, content in deploy.file_map(self.first).items()}
+        for path in (version.removesuffix(".css") + ".CSS", version.replace("site.", "Site.")):
+            with self.subTest(path=path):
+                extra = self.first / path
+                extra.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "exactly one active content-addressed stylesheet"):
+                    deploy.file_map(self.first)
+                with self.assertRaisesRegex(ValueError, "exactly one active content-addressed stylesheet"):
+                    deploy.release_manifest({**checksums, path: deploy.digest(data)}, self.first_commit)
+                extra.unlink()
+
+    def test_versioned_migration_and_legacy_rollback(self):
+        second = self.make_versioned(self.second)
+        self.digest2 = deploy.digest(deploy.release(deploy.file_map(self.second), self.second_commit))
+        self.publish_first()
+        self.prepare_second()
+        plan, contents = deploy.load_backup(self.backup2)
+        self.assertEqual(plan["schema"], deploy.RETAINED_CSS_SCHEMA)
+        self.assertEqual(contents[stylesheet.LEGACY_PATH], (self.first / stylesheet.LEGACY_PATH).read_bytes())
+        self.publish_second()
+        deploy.finish(self.remote, self.backup2, "after")
+        self.assert_release(self.second, self.second_commit)
+        self.assertIsNone(self.remote.read(stylesheet.LEGACY_PATH))
+        deploy.restore(self.remote, self.backup2)
+        deploy.finish(self.remote, self.backup2, "before")
+        self.assert_release(self.first, self.first_commit)
+        self.assertEqual(self.remote.read(second), (self.second / second).read_bytes())
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {second})
+
+    def test_cleanup_protects_active_unexpired_unregistered_and_inconsistent_stylesheets(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        self.prepare_second()
+        self.publish_second()
+        deploy.finish(self.remote, self.backup2, "after")
+        moment = datetime.now(timezone.utc)
+        expired = (moment - timedelta(days=90)).isoformat()
+        young = (moment - timedelta(days=89)).isoformat()
+        paths = {name: stylesheet.versioned_path(deploy.digest(name.encode()))
+                 for name in ("unexpired", "unregistered", "inconsistent", "missing", "retry")}
+        for name, path in paths.items():
+            if name != "missing":
+                (self.root / path).write_bytes(b"bad" if name == "inconsistent" else name.encode())
+        raw, entries = deploy.read_retention(self.remote)
+        entries.update({first: expired, second: expired, paths["unexpired"]: young,
+                        paths["inconsistent"]: expired, paths["missing"]: expired, paths["retry"]: expired})
+        self.remote.write_retention(raw, entries)
+        with self.assertRaisesRegex(ValueError, "operation lock"):
+            deploy.cleanup_stylesheets(self.remote, self.digest2, now=moment)
+        remove_file = self.remote.remove_file
+
+        def fail_one(path):
+            if str(path).endswith(paths["retry"]):
+                raise OSError("temporary deletion failure")
+            return remove_file(path)
+
+        with self.remote.operation_lock(), patch.object(self.remote, "remove_file", side_effect=fail_one):
+            deploy.cleanup_stylesheets(self.remote, self.digest2, now=moment)
+        self.assertIsNone(self.remote.read(first))
+        for name in ("unexpired", "unregistered", "inconsistent", "retry"):
+            self.assertIsNotNone(self.remote.read(paths[name]))
+        self.assertEqual(self.remote.read(second), (self.second / second).read_bytes())
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]),
+                         {second, paths["unexpired"], paths["inconsistent"], paths["retry"]})
+        with self.remote.operation_lock():
+            deploy.cleanup_stylesheets(self.remote, self.digest2, now=moment)
+        self.assertIsNone(self.remote.read(paths["retry"]))
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]),
+                         {second, paths["unexpired"], paths["inconsistent"]})
+
+    def test_retirement_resets_inconsistent_expiry_of_previously_active_css(self):
+        first, _ = self.versioned_pair()
+        self.publish_first()
+        expired = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+        self.remote.write_retention(None, {first: expired})
+        self.prepare_second()
+        github, _, _ = self.recorded_github(self.backup1)
+        integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        self.assert_release(self.second, self.second_commit)
+        self.assertEqual(self.remote.read(first), (self.first / first).read_bytes())
+        _, entries = deploy.read_retention(self.remote)
+        self.assertEqual(set(entries), {first})
+        self.assertGreater(datetime.fromisoformat(entries[first]), datetime.fromisoformat(expired))
+
+    def test_cleanup_registry_write_failure_preserves_success_and_retries(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        expired_data = b"expired stylesheet"
+        expired = stylesheet.versioned_path(deploy.digest(expired_data))
+        (self.root / expired).write_bytes(expired_data)
+        self.remote.write_retention(None, {expired: (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()})
+        self.prepare_second()
+        github, records, statuses = self.recorded_github(self.backup1)
+        write_retention = self.remote.write_retention
+
+        def fail_registry_after_removal(previous, entries):
+            if expired not in entries and self.remote.read(expired) is None:
+                raise OSError("simulated registry write failure after cleanup")
+            return write_retention(previous, entries)
+
+        with patch.object(self.remote, "write_retention", side_effect=fail_registry_after_removal):
+            integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        self.assert_release(self.second, self.second_commit)
+        self.assertEqual(statuses[records[-1]["id"]]["state"], "success")
+        self.assertIsNone(self.remote.read(expired))
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {first, expired})
+        integrity.restore_release(github, self.remote, self.backup2)
+        self.assert_release(self.first, self.first_commit)
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {second})
+
+    def test_cleanup_disconnection_releases_original_lock_on_fresh_connection_and_retries(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        expired_data = b"old stylesheet"
+        expired = stylesheet.versioned_path(deploy.digest(expired_data))
+        (self.root / expired).write_bytes(expired_data)
+        self.remote.write_retention(None, {expired: (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()})
+        self.prepare_second()
+        github, records, statuses = self.recorded_github(self.backup1)
+        original_remove = self.sftp.remove
+        original_lstat = self.sftp.lstat
+        disconnected = False
+        reconnections = []
+
+        def remove_and_disconnect(path):
+            nonlocal disconnected
+            original_remove(path)
+            if path == str(self.root / expired):
+                disconnected = True
+                raise OSError("connection lost after deleting CSS")
+
+        def lstat(path):
+            if disconnected:
+                raise OSError("SFTP disconnected")
+            return original_lstat(path)
+
+        @contextlib.contextmanager
+        def reconnect():
+            reconnections.append(True)
+            yield LocalSFTP(self.home)
+
+        self.remote.reconnect = reconnect
+        with (patch.object(self.sftp, "remove", side_effect=remove_and_disconnect),
+              patch.object(self.sftp, "lstat", side_effect=lstat)):
+            integrity.publish_release(github, self.remote, self.second, self.backup2,
+                                      self.second_commit, self.digest2)
+        self.assertEqual(len(reconnections), 1)
+        self.assertEqual(statuses[records[-1]["id"]]["state"], "success")
+        self.assert_release(self.second, self.second_commit)
+        self.assertIsNone(self.remote.read(deploy.OPERATION_LOCK))
+        self.assertIsNone(self.remote.read(expired))
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {first, expired})
+        integrity.restore_release(github, self.remote, self.backup2)
+        self.assert_release(self.first, self.first_commit)
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {second})
+
+    def test_completed_release_lock_reconnect_preserves_a_different_owner(self):
+        @contextlib.contextmanager
+        def reconnect():
+            yield LocalSFTP(self.home)
+
+        self.remote.reconnect = reconnect
+        foreign = b"other operation owner"
+        lock = self.root / deploy.OPERATION_LOCK
+        with self.assertRaisesRegex(ValueError, "operation lock no longer belongs"):
+            with self.remote.operation_lock():
+                lock.write_bytes(foreign)
+        self.assertEqual(lock.read_bytes(), foreign)
+        lock.unlink()
+        with self.remote.operation_lock():
+            self.remote.release_recorded = True
+            lock.write_bytes(foreign)
+        self.assertEqual(lock.read_bytes(), foreign)
+
+    def test_retirement_refresh_on_resumed_completion_and_cleanup_retry(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        self.prepare_second()
+        github, records, statuses = self.recorded_github(self.backup1)
+        api = github.api.side_effect
+
+        def fail_completion(path, body):
+            if path.endswith("/statuses"):
+                raise OSError("simulated release status failure")
+            return api(path, body)
+
+        github.api.side_effect = fail_completion
+        with self.assertRaisesRegex(OSError, "release status failure"):
+            integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        self.assert_release(self.second, self.second_commit)
+        record_id = records[-1]["id"]
+        raw, entries = deploy.read_retention(self.remote)
+        entries[first] = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+        self.remote.write_retention(raw, entries)
+        github.api.side_effect = api
+        integrity.resume_release(github, self.remote, self.backup2, "after", record_id)
+        self.assertEqual(statuses[record_id]["state"], "success")
+        self.assertIsNotNone(self.remote.read(first))
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {first})
+
+        with self.remote.operation_lock():
+            raw, entries = deploy.read_retention(self.remote)
+            retired = datetime.fromisoformat(entries[first])
+            deploy.cleanup_stylesheets(self.remote, self.digest2, now=retired + timedelta(days=90))
+        self.assertIsNone(self.remote.read(first))
+        # A completed release remains repeatably verifiable after a retained
+        # version from its own plan has been cleaned up.
+        integrity.resume_release(github, self.remote, self.backup2, "after", record_id)
+        self.assert_release(self.second, self.second_commit)
+        self.assertEqual(deploy.read_retention(self.remote)[1], {})
+
+    def test_first_versioned_deployment_rollback_and_retry_with_retained_css(self):
+        first, _ = self.versioned_pair()
+        self.prepare_first()
+        self.sftp.fail_at = str(self.root / "index.html")
+        with self.assertRaises(OSError):
+            deploy.publish(self.remote, self.first, self.backup1, self.first_commit, self.digest1)
+        self.assertIsNotNone(self.remote.read(first))
+        self.sftp.fail_at = None
+        deploy.restore(self.remote, self.backup1)
+        deploy.finish(self.remote, self.backup1, "before")
+        self.assertEqual(self.remote.read("index.html"), self.placeholder)
+        self.assertIsNone(self.remote.read(deploy.MANIFEST))
+        self.assertEqual(set(deploy.read_retention(self.remote)[1]), {first})
+        # The assets directory was absent at backup time. A retry may use the
+        # retained CSS inside that directory after the first-deployment rollback.
+        deploy.publish(self.remote, self.first, self.backup1, self.first_commit, self.digest1)
+        deploy.finish(self.remote, self.backup1, "after")
+        self.assert_release(self.first, self.first_commit)
+        self.assertEqual(deploy.read_retention(self.remote)[1], {})
+
+    def test_first_release_cleanup_removes_empty_assets_and_completion_remains_retryable(self):
+        first, _ = self.versioned_pair()
+        self.publish_first()
+        github, records, statuses = self.recorded_github(self.backup1)
+        integrity.restore_release(github, self.remote, self.backup1)
+        record = records[-1]["id"]
+        raw, entries = deploy.read_retention(self.remote)
+        entries[first] = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+        self.remote.write_retention(raw, entries)
+        integrity.resume_release(github, self.remote, self.backup1, "before", record)
+        self.assertFalse((self.root / "assets").exists())
+        self.assertEqual(deploy.read_retention(self.remote)[1], {})
+        integrity.resume_release(github, self.remote, self.backup1, "before", record)
+        self.assertEqual(statuses[record]["state"], "success")
+        integrity.publish_release(github, self.remote, self.first, self.backup1,
+                                  self.first_commit, self.digest1)
+        self.assert_release(self.first, self.first_commit)
+
+    def test_first_release_empty_assets_cleanup_failure_can_be_retried_or_republished(self):
+        first, _ = self.versioned_pair()
+        self.publish_first()
+        github, records, statuses = self.recorded_github(self.backup1)
+        integrity.restore_release(github, self.remote, self.backup1)
+        record = records[-1]["id"]
+        raw, entries = deploy.read_retention(self.remote)
+        entries[first] = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+        self.remote.write_retention(raw, entries)
+        original_rmdir = self.sftp.rmdir
+
+        def fail_assets_removal(path):
+            if path == str(self.root / "assets"):
+                raise OSError("simulated empty assets removal failure")
+            return original_rmdir(path)
+
+        with patch.object(self.sftp, "rmdir", side_effect=fail_assets_removal):
+            integrity.resume_release(github, self.remote, self.backup1, "before", record)
+            self.assertEqual(statuses[record]["state"], "success")
+            self.assertIsNone(self.remote.read(first))
+            self.assertEqual(list((self.root / "assets").iterdir()), [])
+            integrity.resume_release(github, self.remote, self.backup1, "before", record)
+            self.assertEqual(statuses[record]["state"], "success")
+        integrity.publish_release(github, self.remote, self.first, self.backup1,
+                                  self.first_commit, self.digest1)
+        self.assert_release(self.first, self.first_commit)
+
+    def test_initial_release_can_be_republished_with_other_retained_versions(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        github, records, statuses = self.recorded_github(self.backup1)
+        integrity.restore_release(github, self.remote, self.backup1)
+        self.prepare_second()
+        integrity.publish_release(github, self.remote, self.second, self.backup2,
+                                  self.second_commit, self.digest2)
+        integrity.restore_release(github, self.remote, self.backup2)
+        raw, entries = deploy.read_retention(self.remote)
+        entries[first] = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+        second_retired = entries[second]
+        self.remote.write_retention(raw, entries)
+        integrity.resume_release(github, self.remote, self.backup2, "before", records[-1]["id"])
+        self.assertIsNone(self.remote.read(first))
+        self.assertEqual(self.remote.read(second), (self.second / second).read_bytes())
+        self.assertEqual(deploy.read_retention(self.remote)[1], {second: second_retired})
+        # The original backup predates the assets directory, which now holds
+        # only a different release's unexpired stylesheet.
+        self.assertFalse(deploy.load_backup(self.backup1)[0]["directories"]["assets"])
+        integrity.publish_release(github, self.remote, self.first, self.backup1,
+                                  self.first_commit, self.digest1)
+        self.assert_release(self.first, self.first_commit)
+        self.assertEqual(self.remote.read(second), (self.second / second).read_bytes())
+        self.assertEqual(deploy.read_retention(self.remote)[1], {second: second_retired})
+        self.assertEqual(statuses[records[-1]["id"]]["state"], "success")
+
+    def test_initial_release_restore_and_republish_after_another_backup_removed_assets(self):
+        first, second = self.versioned_pair()
+        self.publish_first()
+        github, records, statuses = self.recorded_github(self.backup1)
+        integrity.restore_release(github, self.remote, self.backup1)
+        self.prepare_second()
+        integrity.publish_release(github, self.remote, self.second, self.backup2,
+                                  self.second_commit, self.digest2)
+        integrity.restore_release(github, self.remote, self.backup2)
+        self.assertTrue(deploy.load_backup(self.backup2)[0]["directories"]["assets"])
+        raw, entries = deploy.read_retention(self.remote)
+        expired = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+        self.assertEqual(set(entries), {first, second})
+        self.remote.write_retention(raw, {path: expired for path in entries})
+        # A previous initial-release backup can retire the entire retention
+        # directory, even though a later backup observed that directory.
+        integrity.restore_release(github, self.remote, self.backup1)
+        self.assertFalse((self.root / "assets").exists())
+        self.assertEqual(deploy.read_retention(self.remote)[1], {})
+        integrity.restore_release(github, self.remote, self.backup2)
+        record = records[-1]["id"]
+        integrity.resume_release(github, self.remote, self.backup2, "before", record)
+        self.assertEqual(statuses[record]["state"], "success")
+        self.assertEqual(self.remote.read("index.html"), self.placeholder)
+        self.assertIsNone(self.remote.read(deploy.MANIFEST))
+        self.assertFalse((self.root / "assets").exists())
+        integrity.publish_release(github, self.remote, self.second, self.backup2,
+                                  self.second_commit, self.digest2)
+        self.assert_release(self.second, self.second_commit)
+
+    def test_initial_release_rejects_assets_directory_changes_during_staging(self):
+        first, _ = self.versioned_pair()
+        self.prepare_first()
+        stage_file = self.remote.stage_file
+
+        def stage_and_create(path, data):
+            stage_file(path, data)
+            if path.name == "pending":
+                directory = self.root / "assets"
+                directory.mkdir()
+                (directory / "host.txt").write_bytes(b"new host file")
+
+        with patch.object(self.remote, "stage_file", side_effect=stage_and_create):
+            with self.assertRaisesRegex(ValueError, "Remote directory differs.*assets"):
+                deploy.publish(self.remote, self.first, self.backup1, self.first_commit, self.digest1)
+        self.assertEqual(self.remote.read("index.html"), self.placeholder)
+        self.assertIsNone(self.remote.read(deploy.PENDING))
+        self.assertIsNone(self.remote.read(first))
+        self.assertEqual((self.root / "assets/host.txt").read_bytes(), b"new host file")
 
     def test_metrics_combine_preparation_and_publication(self):
         self.prepare_mixed_delta()
@@ -456,11 +983,15 @@ class DeploymentTests(unittest.TestCase):
         github.api.side_effect = api
         return github, records, statuses
 
-    def fetch_local_public(self, path, *, include_body=False):
+    def fetch_local_public(self, path, *, include_body=False, exact=False):
         relative = f"{path}index.html" if not path or path.endswith("/") else path
         data = self.remote.read(relative)
-        return (integrity.Response(404) if data is None else
-                integrity.Response(200, deploy.digest(data), len(data), data if include_body else None))
+        content_type = "text/css" if path.endswith(".css") else None
+        cache_control = "public, max-age=604800" if path.endswith(".css") else ""
+        if data is None:
+            return integrity.Response(404, cache_control=cache_control)
+        return integrity.Response(200, deploy.digest(data), len(data), data if include_body else None,
+                                  content_type=content_type, cache_control=cache_control)
 
     def test_restore_rejects_live_manifest_inconsistent_with_verified_release(self):
         self.prepare_mixed_delta()
@@ -905,10 +1436,7 @@ class DeploymentTests(unittest.TestCase):
         def fetch(path, **kwargs):
             self.assertIsNotNone(self.remote.read(deploy.OPERATION_LOCK))
             checked.append(path)
-            relative = f"{path}index.html" if not path or path.endswith("/") else path
-            data = self.remote.read(relative)
-            return (integrity.Response(404) if data is None else
-                    integrity.Response(200, deploy.digest(data), len(data), data if kwargs.get("include_body") else None))
+            return self.fetch_local_public(path, **kwargs)
 
         verify = integrity.verify_target_public
         with patch.object(integrity, "verify_target_public", side_effect=lambda backup, state: verify(backup, state, fetch)):
@@ -1200,10 +1728,10 @@ class DeploymentTests(unittest.TestCase):
         original_apply = self.remote.apply
         original_root = None
 
-        def substitute_parent(*args):
+        def substitute_parent(*args, **kwargs):
             nonlocal original_root
             original_root = self.swap_root_parent()
-            return original_apply(*args)
+            return original_apply(*args, **kwargs)
 
         with patch.object(self.remote, "apply", side_effect=substitute_parent):
             with self.assertRaisesRegex(ValueError, "real SFTP directory"):

@@ -39,26 +39,44 @@ To publish a release:
    used by recovery from saved backups. It verifies the saved plan, the exact
    build and the previous release identity again, and stages and verifies only
    added and changed files and the new manifest in a temporary directory within
-   the document root. Unchanged file contents are neither read over SFTP,
+   the document root. Ordinarily, unchanged file contents are neither read over SFTP,
    backed up, staged nor replaced. It rechecks affected paths and directories
    after staging, rechecks the protected deployment ID and the trusted record,
    creates the release verification record in GitHub Deployments, then uses
    atomic SFTP overwrites for individual files.
+   A new content-addressed stylesheet is installed and verified before HTML
+   references it. A matching existing version can be reused after verifying
+   its SHA-256. A file with different bytes at that path stops publication.
+   An unchanged active stylesheet is checked by SHA-256 before reuse, with
+   no backup, staging or replacement required.
    The hosting configuration and other unmanaged files are preserved. The
-   release manifest records the commit and checksums of the managed files;
-   obsolete managed files are removed. Before the first live file replacement,
+   release manifest records the commit and checksums of the active artifact.
+   Obsolete managed files are removed, except for inactive content-addressed
+   stylesheet versions, which follow the retention policy below.
+   Before the first live file replacement,
    the workflow records the run and backup identity in an atomic transaction
    marker `.world-illustrated-pending.json`. A failure can leave a mixture of
    two releases, but another deployment is blocked until recovery completes.
 4. Check the deployment result and the HTTP smoke checks for `/`, `/en/`, and
    `/ru/`. Each must return HTTP 200 with a response body matching the validated
    artifact. The job also checks the public manifest, the affected content and
-   the absence of removed paths. After verifying the affected files and manifest
+   the absence of removed paths. For each target release containing a
+   content-addressed stylesheet, it also checks `assets/site.<sha256>.css`
+   even if the CSS is unchanged, requiring HTTP 200, `text/css` and a SHA-256
+   matching the release manifest. For retained versions affected by the operation,
+   the job also verifies the exact URL without cache-busting parameters.
+   After verifying the affected files and manifest
    over SFTP and completing the HTTP checks, it removes the transaction marker
    and marks the release record as successful. The record contains the source
    commit, expected manifest SHA-256, exact recovery plan SHA-256 and the
    associated protected deployment ID.
-   The job releases the operation lock after recording completion.
+   The job then attempts to clean up expired inactive stylesheet versions under
+   the operation lock. Cleanup errors are reported as warnings and can be retried
+   after a subsequent successful operation.
+   The job releases the operation lock after recording completion. If cleanup
+   loses the SFTP connection, it reconnects to release only its original lock.
+   If reconnection or ownership verification fails, the release remains
+   successful and the job reports a warning with the stale-lock recovery procedure.
 
 The first release replaces the temporary `noindex` index and preserves the
 host's `.htaccess` and default `index.php`. A release with identical content
@@ -85,6 +103,33 @@ download, backup verification and restoration. It reports counts in the reverse
 direction, from the intended release to the previous one. The independent daily
 audit performs full public content verification.
 
+## Stylesheet retention and cleanup
+
+Each release manifest contains the single active stylesheet of its validated
+artifact. Inactive `assets/site.<sha256>.css` versions remain on the host,
+tracked separately in `.world-illustrated-css-retention.json` with UTC
+deactivation times. The 90-day minimum retention period starts when a version
+ceases to be active after publication or recovery. Reactivation clears its
+expiration. A stylesheet installed during interrupted publication remains
+available and is retired when recovery completes.
+
+After a successful deployment or rollback, the production job uses the same
+exclusive operation lock to check the verified manifest and retention registry.
+It deletes a registered inactive stylesheet only after 90 days, if its path
+is absent from the active release and its bytes match the filename hash.
+Cleanup updates the registry after deleting files and can safely retry if
+interrupted. After reverting a first publication, cleanup also removes the
+originally absent `assets/` directory when its last retained stylesheet is
+deleted and it becomes empty. In the state before the first managed release,
+the directory may exist or be absent according to the retained history of any
+publication. Reusing an earlier backup verifies the affected files and checks
+the directory's current existence throughout staging. Repeated verification
+and publication remain possible after the empty directory is removed or its
+removal fails. The job reports cleanup failures without changing the successful
+release status. Expired versions may remain longer until the next successful
+operation. The cleanup policy covers content-addressed CSS files. The daily
+integrity audit continues to verify the active release over HTTPS.
+
 ## Recover a failed deployment or roll back
 
 The incremental pre-deployment recovery artifact contains `plan.json` with
@@ -96,6 +141,11 @@ including its commit. A metadata-only release needs only the two manifests and
 plan. Legacy full-backup artifacts remain recoverable with the current scripts.
 The validated site and recovery artifacts have a 90-day retention
 period. Download and retain the relevant artifacts for longer-term recovery.
+For a stylesheet-changing release, the backup contains the prior active
+stylesheet bytes, even though its content-addressed file remains on the server.
+The newer recovery-plan schema distinguishes the logical release inventories
+from physically retained immutable stylesheets. Earlier incremental and
+full-backup formats and releases using `assets/site.css` remain recoverable.
 
 1. If publication fails or the site's smoke checks fail, find the run ID (the
    number in its Actions URL) and attempt number of the deployment to undo.
@@ -110,15 +160,18 @@ period. Download and retain the relevant artifacts for longer-term recovery.
    release and no pending marker, the live manifest must match that record.
    An incomplete record must identify the selected recovery plan even if its
    transaction marker is already absent. The job restores the affected original
-   files and removes managed files that were absent before
-   deployment. It checks the affected files and directories, the restored
-   manifest, removed paths and the publicly served canonical pages before
-   removing the transaction marker and marking the new
+   files and removes managed files that were absent before deployment, while
+   retaining displaced content-addressed stylesheets. The target stylesheet
+   is verified or restored from the backup before the HTML is restored.
+   It checks the affected files and directories, the restored
+   manifest, removed paths, publicly served canonical pages and exact versioned
+   stylesheet URL when present. It then removes the transaction marker and marks the new
    release record as successful. The record describes the restored release,
    including its original source commit. Recovery removes
    directories absent before publication only if they are empty, starting with
    their deepest children. Pre-existing directories and directories containing
-   unrelated files are preserved.
+   unrelated files are preserved. Expired inactive CSS cleanup runs after
+   successful recovery under the same lock.
 3. Verify the outcome before rerunning deployment. Recovery can be repeated
    after an interrupted restoration. It refuses to overwrite a state that
    differs from both recorded versions. Without a pending marker, it requires

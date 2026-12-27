@@ -1,13 +1,16 @@
 """Cover integrity checks, release records and concurrent publication."""
 
+from dataclasses import replace
+from email.message import Message
 from hashlib import sha256
 import io
 import os
+from urllib.error import HTTPError
 import zipfile
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts import deploy_site as deploy
+from scripts import deploy_site as deploy, stylesheet
 from scripts import production_integrity as integrity
 
 
@@ -63,6 +66,51 @@ class IntegrityTests(unittest.TestCase):
             fetch.assert_called_once()
             sleep.assert_not_called()
 
+    def test_stylesheet_verification_checks_exact_url_type_and_bytes(self):
+        version = sha256(b"stylesheet").hexdigest()
+        path = stylesheet.versioned_path(version)
+        safe = integrity.Response(200, version, 10, content_type="text/css", cache_control="public, max-age=604800")
+        fetch = Mock(return_value=safe)
+        integrity.verify_stylesheet(path, version, fetch)
+        fetch.assert_called_once_with(path, exact=True)
+        for response, error in (
+            (replace(safe, content_type="text/html"), "expected Content-Type text/css"),
+            (replace(safe, checksum="0" * 64), "expected SHA-256"),
+            (integrity.Response(404), "HTTP 404"),
+        ):
+            with self.subTest(response=response):
+                fetch.return_value = response
+                with self.assertRaisesRegex(ValueError, error):
+                    integrity.verify_stylesheet(path, version, fetch)
+
+    def test_versioned_http_request_uses_exact_filename_without_cache_overrides(self):
+        data = b"stylesheet"
+        version = sha256(data).hexdigest()
+        path = stylesheet.versioned_path(version)
+        headers = Message()
+        headers["Content-Type"] = "text/css; charset=utf-8"
+        headers["Cache-Control"] = "public"
+        headers["Cache-Control"] = "max-age=604800"
+        stream = io.BytesIO(data)
+        stream.status = 200
+        stream.headers = headers
+        with patch.object(integrity, "build_opener") as opener:
+            opener.return_value.open.return_value = stream
+            response = integrity.fetch_public(path, exact=True)
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.full_url, f"https://{deploy.HOST}/{path}")
+        self.assertIsNone(request.get_header("Cache-control"))
+        self.assertIsNone(request.get_header("Pragma"))
+        self.assertEqual(response.checksum, version)
+        self.assertEqual(response.content_type, "text/css")
+        self.assertEqual(response.cache_control, "public, max-age=604800")
+
+        with patch.object(integrity, "build_opener") as opener:
+            opener.return_value.open.side_effect = HTTPError(request.full_url, 404, "Missing", headers, io.BytesIO())
+            response = integrity.fetch_public(path, exact=True)
+        self.assertEqual(response.status, 404)
+        self.assertEqual(response.cache_control, "public, max-age=604800")
+
     def test_checks_every_file_and_reports_total(self):
         result = self.audit()
         self.assertIsNone(result.inconclusive)
@@ -93,6 +141,16 @@ class IntegrityTests(unittest.TestCase):
         self.assertIsNone(result.inconclusive)
         self.assertEqual(result.files, 2)
         self.assertEqual(result.mismatches, ())
+
+    def test_audit_rejects_incorrect_content_addressed_stylesheet_checksum(self):
+        files = {path: deploy.digest(data) for path, data in self.files.items()}
+        version = stylesheet.versioned_path("0" * 64)
+        files[version] = files.pop(stylesheet.LEGACY_PATH)
+        self.update_manifest(deploy.json_bytes({"commit": self.commit, "files": files}))
+        result = self.audit()
+        self.assertIsNone(result.inconclusive)
+        self.assertTrue(any("Content-addressed stylesheet checksum differs from its filename" in reason
+                            for reason in result.mismatches))
 
     def test_reports_missing_error_and_changed_content(self):
         self.responses["robots.txt"] = integrity.Response(404)

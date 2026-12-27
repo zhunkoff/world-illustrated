@@ -2,12 +2,13 @@
 """Build and validate the bilingual site for The World, Illustrated."""
 
 import argparse
+from base64 import b64encode
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 import fcntl
-from hashlib import sha256
+from hashlib import sha256, sha384, sha512
 from html import escape
 import os
 from pathlib import Path
@@ -23,11 +24,17 @@ from xml.etree import ElementTree
 import html5lib
 from PIL import Image
 
+if __package__:
+    from . import stylesheet
+else:
+    import stylesheet
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 PUBLIC_SITE_URL = "https://world-illustrated.com/"
+HTML_WHITESPACE = " \t\n\r\f"
 SITEMAP_NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 CC_BY_URL = "https://creativecommons.org/licenses/by/4.0/"
 # An invariant compiler clock, independent of the checkout and publication dates.
@@ -109,6 +116,35 @@ def preview_route(language: str, guide: Guide | None = None) -> str:
     if guide is None:
         return f"{language}/catalog.png"
     return guide.route(language) + guide.filename(language, "png")
+
+
+def stylesheet_url(site: Path, base: str) -> str:
+    assets = site / "assets"
+    path = stylesheet.active_path(path.relative_to(site).as_posix() for path in assets.glob("*") if path.is_file())
+    if (site / path).is_symlink():
+        raise ValueError(f"{site / path}: stylesheet must be a regular file")
+    if sha256((site / path).read_bytes()).hexdigest() != stylesheet.path_digest(path):
+        raise ValueError(f"{site / path}: stylesheet SHA-256 does not match its filename")
+    return f"{base}/{path}"
+
+
+def html_tokens(value: str) -> list[str]:
+    # HTML space-separated tokens use only ASCII whitespace, never NBSP or
+    # other Unicode whitespace recognized by Python's default split().
+    return re.findall(r"[^ \t\n\r\f]+", value)
+
+
+def matching_stylesheet_integrity(value: str, data: bytes) -> bool:
+    # Subresource Integrity checks the strongest supported algorithm present.
+    # A correct SHA-256 token cannot compensate for a wrong SHA-512 token.
+    for algorithm in (sha512, sha384, sha256):
+        checksum = algorithm(data)
+        prefix = checksum.name + "-"
+        candidates = [token for token in html_tokens(value) if token.startswith(prefix)]
+        if candidates:
+            expected = prefix + b64encode(checksum.digest()).decode("ascii")
+            return expected in candidates
+    return False
 
 
 @dataclass(frozen=True)
@@ -275,7 +311,7 @@ def read_guides() -> list[Guide]:
 
 def page(
     body: str, language: str, base: str, guide: Guide | None = None,
-    *, redirect: str | None = None,
+    *, stylesheet: str, redirect: str | None = None,
 ) -> str:
     labels = LANGUAGES[language]
     brand = escape(labels["brand"])
@@ -290,7 +326,7 @@ def page(
   <meta name="viewport" content="width=device-width, initial-scale=1">
 {refresh}  <title>{escape(metadata.title)}</title>
 {seo_head(metadata, redirect=redirect is not None)}
-  <link rel="stylesheet" href="{base}/assets/site.css">
+  <link rel="stylesheet" href="{stylesheet}">
 </head>
 <body>
   <header class="site-header frame">
@@ -310,7 +346,7 @@ def page(
 """
 
 
-def catalog_page(guides: list[Guide], language: str, base: str) -> str:
+def catalog_page(guides: list[Guide], language: str, base: str, *, stylesheet: str) -> str:
     labels = LANGUAGES[language]
     title = labels["catalog"]
     groups: dict[str, tuple[str, list[str]]] = {}
@@ -343,10 +379,12 @@ def catalog_page(guides: list[Guide], language: str, base: str) -> str:
     catalog = "\n".join(listings)
     body = f"""    <h1>{title}</h1>
 {catalog}"""
-    return page(body, language, base)
+    return page(body, language, base, stylesheet=stylesheet)
 
 
-def guide_page(guide: Guide, language: str, base: str, related: Guide | None = None) -> str:
+def guide_page(
+    guide: Guide, language: str, base: str, related: Guide | None = None, *, stylesheet: str,
+) -> str:
     labels = LANGUAGES[language]
     copy = guide.text[language]
     route = f"{base}/{guide.route(language)}"
@@ -384,7 +422,7 @@ def guide_page(guide: Guide, language: str, base: str, related: Guide | None = N
         </ul>{related_html}
       </div>
     </article>"""
-    return page(body, language, base, guide)
+    return page(body, language, base, guide, stylesheet=stylesheet)
 
 
 def command(args: list[str], **kwargs) -> str:
@@ -536,24 +574,27 @@ def build(guides: list[Guide], base: str) -> None:
         work = Path(directory)
         site = work / "dist"
         (site / "assets").mkdir(parents=True)
-        shutil.copyfile(ROOT / "site" / "site.css", site / "assets" / "site.css")
+        css = (ROOT / "site" / "site.css").read_bytes()
+        css_path = stylesheet.versioned_path(sha256(css).hexdigest())
+        (site / css_path).write_bytes(css)
+        stylesheet_href = stylesheet_url(site, base)
 
         for language in LANGUAGES:
             catalog = site / language / "index.html"
             catalog.parent.mkdir()
-            catalog.write_text(catalog_page(guides, language, base), encoding="utf-8")
+            catalog.write_text(catalog_page(guides, language, base, stylesheet=stylesheet_href), encoding="utf-8")
             for guide in guides:
                 destination = site / guide.route(language)
                 destination.mkdir()
                 build_artwork(guide, language, work, destination, env)
                 related = by_slug[guide.related] if guide.related is not None else None
-                html = guide_page(guide, language, base, related)
+                html = guide_page(guide, language, base, related, stylesheet=stylesheet_href)
                 (destination / "index.html").write_text(html, encoding="utf-8")
             build_catalog_preview(guides, language, work, catalog.parent, env)
         english_catalog = f"{base}/en/"
         root = page(
             f'    <p><a href="{english_catalog}">Continue to the English catalog</a></p>',
-            "en", base, redirect=english_catalog,
+            "en", base, stylesheet=stylesheet_href, redirect=english_catalog,
         )
         (site / "index.html").write_text(root, encoding="utf-8")
         write_crawl_files(site, guides)
@@ -600,6 +641,10 @@ class PageLinks:
         self.alternates = []
         self.open_graph = []
         self.robots = []
+        self.stylesheets = []
+        self.conditional_stylesheets = []
+        self.stylesheet_integrities = []
+        self.has_base_href = False
 
         # Only metadata in the parsed document head can describe the page.
         head = document.find("head")
@@ -614,7 +659,7 @@ class PageLinks:
                 if property_name.startswith("og:"):
                     self.open_graph.append((property_name, content))
             if element.tag == "link":
-                rel = (element.get("rel") or "").lower().split()
+                rel = html_tokens((element.get("rel") or "").lower())
                 if "canonical" in rel:
                     self.canonicals.append(element.get("href"))
                 if "alternate" in rel and "hreflang" in element.attrib:
@@ -629,6 +674,21 @@ class PageLinks:
                     self.robots.append(element.get("content") or "")
             if element.tag == "a" and "hreflang" in element.attrib:
                 self.language_switches.append((element.get("hreflang"), element.get("href")))
+            if element.tag == "base" and "href" in element.attrib:
+                self.has_base_href = True
+            if element.tag == "link":
+                rel = html_tokens((element.get("rel") or "").lower())
+                if "stylesheet" in rel:
+                    href = element.get("href")
+                    self.stylesheets.append(href)
+                    media = (element.get("media") or "").strip(HTML_WHITESPACE).lower()
+                    content_type = (element.get("type") or "").strip(HTML_WHITESPACE).lower()
+                    if "integrity" in element.attrib:
+                        self.stylesheet_integrities.append(element.get("integrity"))
+                    if ("alternate" in rel or "disabled" in element.attrib
+                            or any(name.startswith("on") for name in element.attrib)
+                            or media not in {"", "all"} or content_type not in {"", "text/css"}):
+                        self.conditional_stylesheets.append(href)
             if href := element.get("href"):
                 self.hrefs.add(href)
             if src := element.get("src"):
@@ -732,7 +792,7 @@ def check_seo(
 
 def check_page(
     site: Path, relative_path: str, language: str, base: str, hrefs: set[str], images: set[str],
-    *, language_switch_href: str, guide: Guide | None = None, redirect: str | None = None,
+    *, stylesheet: str, language_switch_href: str, guide: Guide | None = None, redirect: str | None = None,
 ) -> PageLinks:
     path = site / relative_path
     links = PageLinks(path.read_text(encoding="utf-8"), path)
@@ -745,8 +805,15 @@ def check_page(
     other = "ru" if language == "en" else "en"
     if links.language_switches != [(other, language_switch_href)]:
         raise ValueError(f"{path}: expected language switch hreflang={other} to {language_switch_href}")
-    required = hrefs | {f"{base}/assets/site.css"}
-    missing = (required - links.hrefs) | (images - links.images)
+    if links.has_base_href:
+        raise ValueError(f"{path}: unexpected base href; local URLs must resolve against the page origin")
+    if links.stylesheets != [stylesheet] or links.conditional_stylesheets:
+        raise ValueError(f"{path}: expected exactly one unconditional stylesheet link to {stylesheet}")
+    if links.stylesheet_integrities:
+        css_bytes = (site / stylesheet.removeprefix(f"{base}/")).read_bytes()
+        if not matching_stylesheet_integrity(links.stylesheet_integrities[0], css_bytes):
+            raise ValueError(f"{path}: expected stylesheet integrity matching the published bytes")
+    missing = (hrefs - links.hrefs) | (images - links.images)
     if missing:
         raise ValueError(f"{path}: missing links {', '.join(sorted(missing))}")
 
@@ -909,11 +976,17 @@ def check_crawl_files(site: Path, pages: dict[str, PageLinks]) -> None:
 def validate(site: Path, guides: list[Guide], base: str) -> None:
     if (site / ".nojekyll").exists():
         raise ValueError(f"{site}: unexpected .nojekyll")
+    expected_pages = {"index.html", *(route + "index.html" for route in published_routes(guides))}
+    actual_pages = {path.relative_to(site).as_posix() for path in site.rglob("*.html") if path.is_file()}
+    unexpected_pages = actual_pages - expected_pages
+    if unexpected_pages:
+        raise ValueError(f"{site}: unexpected HTML pages: {', '.join(sorted(unexpected_pages))}")
     english_catalog = f"{base}/en/"
+    stylesheet = stylesheet_url(site, base)
     check_page(
         site, "index.html", "en", base,
         {english_catalog, f"{base}/ru/"}, set(),
-        language_switch_href=f"{base}/ru/", redirect=english_catalog,
+        stylesheet=stylesheet, language_switch_href=f"{base}/ru/", redirect=english_catalog,
     )
     pages = {}
     for language in LANGUAGES:
@@ -935,6 +1008,7 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
                 site, f"{route}index.html", language, base,
                 guide_links,
                 {f"{base}/{svg}"},
+                stylesheet=stylesheet,
                 language_switch_href=f"{base}/{guide.route(other)}",
                 guide=guide,
             )
@@ -942,7 +1016,7 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
         pages[f"{PUBLIC_SITE_URL}{language}/"] = check_page(
             site, f"{language}/index.html", language, base,
             catalog_links, catalog_previews,
-            language_switch_href=f"{base}/{other}/",
+            stylesheet=stylesheet, language_switch_href=f"{base}/{other}/",
         )
     check_crawl_files(site, pages)
 

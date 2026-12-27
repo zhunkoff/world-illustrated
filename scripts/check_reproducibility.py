@@ -4,18 +4,16 @@ import fcntl
 from hashlib import sha256
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from scripts import site
+from scripts import site, stylesheet
 from scripts.deploy_site import regular_files
 
 
 SOURCE_DIRECTORIES = ("scripts", "site", "latex", "materials", "sections")
-CSS = "assets/site.css"
 
 
 def inventory(directory: Path) -> dict[str, str]:
@@ -23,18 +21,19 @@ def inventory(directory: Path) -> dict[str, str]:
             for name, path in regular_files(directory)}
 
 
-def differences(reference: dict[str, str], candidate: dict[str, str], label: str) -> set[str]:
+def differences(reference: dict[str, str], candidate: dict[str, str], label: str,
+                *, removed=(), added=()) -> set[str]:
     missing = reference.keys() - candidate.keys()
-    added = candidate.keys() - reference.keys()
-    if missing or added:
+    new = candidate.keys() - reference.keys()
+    if missing != set(removed) or new != set(added):
         raise ValueError(f"{label}: different file inventories\n"
-                         f"  missing: {sorted(missing)}\n  added: {sorted(added)}")
-    return {name for name, digest in reference.items() if candidate[name] != digest}
+                         f"  missing: {sorted(missing)}\n  added: {sorted(new)}")
+    return {name for name in reference.keys() & candidate.keys() if candidate[name] != reference[name]}
 
 
 def require_changes(reference: dict[str, str], candidate: dict[str, str],
-                    expected: set[str], label: str) -> None:
-    changed = differences(reference, candidate, label)
+                    expected: set[str], label: str, *, removed=(), added=()) -> None:
+    changed = differences(reference, candidate, label, removed=removed, added=added)
     unexpected = changed - expected
     unchanged = expected - changed
     if unexpected or unchanged:
@@ -42,7 +41,8 @@ def require_changes(reference: dict[str, str], candidate: dict[str, str],
                             for name in sorted(unexpected))
         raise ValueError(f"{label}: unexpected hash changes\n{details}\n"
                          f"  expected changes missing: {sorted(unchanged)}")
-    print(f"{label}: {len(reference)} paths, {len(changed)} expected differences", flush=True)
+    print(f"{label}: {len(reference)} paths, {len(changed)} expected differences, "
+          f"{len(removed)} removed, {len(added)} added", flush=True)
 
 
 def clean_build(directory: Path, base: str, edit=None) -> Path:
@@ -57,7 +57,7 @@ def clean_build(directory: Path, base: str, edit=None) -> Path:
     # starts with a new TeX cache and generates and validates its own dist/.
     env = os.environ | {"BASE_PATH": base, "SOURCE_DATE_EPOCH": "1700000000"}
     print(f"Building variant {directory.name} for {base}", flush=True)
-    subprocess.run([sys.executable, "scripts/site.py", "build"], cwd=directory, env=env, check=True)
+    subprocess.run([sys.executable, "-B", "scripts/site.py", "build"], cwd=directory, env=env, check=True)
     return directory / "dist"
 
 
@@ -75,25 +75,26 @@ def edit_material(directory: Path, slug: str) -> None:
     source.write_text(mark + "\n" + source.read_text(encoding="utf-8"), encoding="utf-8")
 
 
-def css_changes(reference: Path, candidate: Path, before: dict[str, str],
-                after: dict[str, str]) -> set[str]:
-    expected = {CSS}
-    # Issue #107 will version the stylesheet link with the CSS content hash.
-    # Permit exactly that dependent HTML substitution once it is implemented.
-    old_hash = before[CSS].encode()
-    new_hash = after[CSS].encode()
-    versioned_href = re.compile(rb'href="/' + re.escape(CSS.encode()) + rb'\?[^"\n]*='
-                                + old_hash + rb'(?=[&"])[^"\n]*"')
+def check_css_changes(reference: Path, candidate: Path, before: dict[str, str],
+                      after: dict[str, str]) -> None:
+    old_css = stylesheet.active_path(before)
+    new_css = stylesheet.active_path(after)
+    if (old_css == new_css or stylesheet.path_digest(old_css) != before[old_css]
+            or stylesheet.path_digest(new_css) != after[new_css]):
+        raise ValueError("CSS change: expected a new content-addressed stylesheet path")
+    expected = set()
+    old_href = f'href="/{old_css}"'.encode()
+    new_href = f'href="/{new_css}"'.encode()
     for name in before:
         if not name.endswith(".html"):
             continue
         original = (reference / name).read_bytes()
-        updated = versioned_href.sub(lambda match: match[0].replace(old_hash, new_hash), original)
-        if updated != original:
-            expected.add(name)
-            if (candidate / name).read_bytes() != updated:
-                raise ValueError(f"CSS change: unexpected HTML difference in {name}")
-    return expected
+        if original.count(old_href) != 1:
+            raise ValueError(f"CSS change: expected one versioned stylesheet URL in {name}")
+        expected.add(name)
+        if (candidate / name).read_bytes() != original.replace(old_href, new_href):
+            raise ValueError(f"CSS change: unexpected HTML difference in {name}")
+    require_changes(before, after, expected, "CSS change", removed={old_css}, added={new_css})
 
 
 def check_preview(work: Path, baseline: dict[str, str]) -> None:
@@ -122,7 +123,7 @@ def check_reproducibility() -> None:
 
         css = clean_build(work / "changed-css", "/", edit_css)
         css_inventory = inventory(css)
-        require_changes(baseline, css_inventory, css_changes(reference, css, baseline, css_inventory), "CSS change")
+        check_css_changes(reference, css, baseline, css_inventory)
 
         sample = site.catalog_preview_guides(site.read_guides())[0]
         material = clean_build(work / "changed-material", "/",

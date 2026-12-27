@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import errno
 from hashlib import sha256
 import io
@@ -17,15 +18,22 @@ import time
 from urllib.parse import urlencode
 import uuid
 
+if __package__:
+    from . import stylesheet
+else:
+    import stylesheet
+
 
 HOST = "world-illustrated.com"
 DOCUMENT_ROOT = "domains/world-illustrated.com/public_html"
 MANIFEST = ".world-illustrated-release.json"
 PENDING = ".world-illustrated-pending.json"
 OPERATION_LOCK = ".world-illustrated-operation.json"
+CSS_RETENTION = ".world-illustrated-css-retention.json"
+CSS_RETENTION_PERIOD = timedelta(days=90)
 KNOWN_HOSTS = Path(__file__).resolve().parents[1] / ".github" / "production_known_hosts"
 FIXED_FILES = {
-    "index.html", "robots.txt", "sitemap.xml", "assets/site.css",
+    "index.html", "robots.txt", "sitemap.xml", stylesheet.LEGACY_PATH,
     "en/index.html", "ru/index.html", "en/catalog.png", "ru/catalog.png",
 }
 GUIDE_FILE = re.compile(
@@ -42,6 +50,7 @@ ASSET_FILE = re.compile(
     r"\.(?:css|js|mjs|map|json|png|jpe?g|gif|webp|avif|ico|svg|woff2?|ttf|otf|wasm|txt|xml)", re.IGNORECASE,
 )
 DELTA_SCHEMA = 2
+RETAINED_CSS_SCHEMA = 3
 
 
 def static_asset(path):
@@ -88,20 +97,26 @@ def regular_files(directory):
 
 def file_map(directory):
     files = {site_path(name): path.read_bytes() for name, path in regular_files(directory)}
-    if not FIXED_FILES <= files.keys():
+    if not FIXED_FILES - {stylesheet.LEGACY_PATH} <= files.keys():
         raise ValueError("The site artifact is missing required files")
+    path = stylesheet.active_path(files, allow_legacy=True)
+    if stylesheet.path_digest(path) is not None and digest(files[path]) != stylesheet.path_digest(path):
+        raise ValueError(f"{path}: stylesheet SHA-256 does not match its filename")
     return files
 
 
 def release_manifest(checksums, commit):
     if not isinstance(commit, str) or not SHA.fullmatch(commit):
         raise ValueError("Expected a full source commit SHA")
-    if not isinstance(checksums, dict) or not FIXED_FILES <= checksums.keys():
+    if not isinstance(checksums, dict) or not FIXED_FILES - {stylesheet.LEGACY_PATH} <= checksums.keys():
         raise ValueError("Invalid deployed release manifest")
     for path, checksum in checksums.items():
         site_path(path)
         if not isinstance(checksum, str) or not DIGEST.fullmatch(checksum):
             raise ValueError("Invalid deployed file checksum")
+    path = stylesheet.active_path(checksums, allow_legacy=True)
+    if stylesheet.path_digest(path) is not None and checksums[path] != stylesheet.path_digest(path):
+        raise ValueError(f"{path}: stylesheet SHA-256 does not match its filename")
     if checksums.keys() & parent_directories(checksums):
         raise ValueError("File conflicts with a managed directory")
     return json_bytes({"commit": commit, "files": checksums})
@@ -155,8 +170,23 @@ def classify_paths(before, after):
     return groups
 
 
+def is_delta_plan(plan):
+    return plan.get("schema") in {DELTA_SCHEMA, RETAINED_CSS_SCHEMA}
+
+
+def immutable_stylesheet(plan, path):
+    return stylesheet.path_digest(path) if plan.get("schema") == RETAINED_CSS_SCHEMA else None
+
+
+def assets_directory_is_independent(plan):
+    # Before the first managed release there are no active assets. Retained
+    # versions from any publication may have created or removed this directory
+    # since the backup was prepared, independently of its logical before state.
+    return plan.get("schema") == RETAINED_CSS_SCHEMA and plan["before"][MANIFEST] is None
+
+
 def affected_paths(plan):
-    if plan.get("schema") != DELTA_SCHEMA:
+    if not is_delta_plan(plan):
         return set(plan["before"])
     return {path for path in plan["before"]
             if path == MANIFEST or plan["before"][MANIFEST] is None
@@ -168,6 +198,69 @@ def classified_release(plan):
     # as added to the managed release, while still backing up its original bytes.
     before = plan["before"] if plan["before"][MANIFEST] is not None else {}
     return classify_paths(before, plan["after"])
+
+
+def plan_stylesheet(plan, state):
+    if plan[state][MANIFEST] is None:
+        return None
+    return stylesheet.active_path((path for path, checksum in plan[state].items() if checksum is not None),
+                                  allow_legacy=True)
+
+
+def expected_files(plan, states):
+    expected = {path: {plan[state][path] for state in states} for path in affected_paths(plan)}
+    # Reusing the active stylesheet also requires verifying its bytes when its
+    # path is unchanged. It still needs no backup, staging or replacement.
+    for path in plan["before"]:
+        version = immutable_stylesheet(plan, path)
+        if version is not None and plan["before"][path] == plan["after"][path] == version:
+            expected[path] = {version}
+    # A version absent from a release manifest can still be on disk, or
+    # already expired. Only the exact immutable bytes are eligible for reuse.
+    for path, checksums in expected.items():
+        version = immutable_stylesheet(plan, path)
+        if version is not None and None in checksums:
+            checksums.add(version)
+    return expected
+
+
+def retained_stylesheets(plan, state):
+    return {path: immutable_stylesheet(plan, path) for path in affected_paths(plan)
+            if immutable_stylesheet(plan, path) is not None and plan[state][path] is None}
+
+
+def changes_for_operation(remote, plan, states, target, *, mismatch):
+    expected = expected_files(plan, states)
+    updates = {}
+    for path in sorted(expected):
+        observed = digest(remote.read(path))
+        if observed not in expected[path]:
+            raise ValueError(f"{mismatch}: {path}")
+        expected[path] = {observed}
+        data = target.get(path)
+        if immutable_stylesheet(plan, path) is not None and (data is None or observed == digest(data)):
+            # Retire inactive versions without deleting them and reuse an
+            # existing immutable file without staging or overwriting it.
+            continue
+        updates[path] = data
+    return updates, expected
+
+
+def verify_release_files(remote, plan, state, *, allow_missing_retired):
+    checksums = {path: plan[state][path] for path in affected_paths(plan)}
+    active = plan_stylesheet(plan, state)
+    if active is not None and immutable_stylesheet(plan, active) is not None:
+        checksums[active] = plan[state][active]
+    for path, checksum in list(checksums.items()):
+        version = immutable_stylesheet(plan, path)
+        if version is not None and checksum is None:
+            # A completed publication must retain its previous active CSS.
+            # A rollback may undo a publication that never installed its CSS.
+            if (state == "before" or allow_missing_retired) and remote.read(path) is None:
+                del checksums[path]
+            else:
+                checksums[path] = version
+    remote.verify(checksums)
 
 
 def plan_digest(plan):
@@ -281,10 +374,13 @@ class DeploymentMetrics:
 
 
 class RemoteSite:
-    def __init__(self, sftp, metrics=None):
+    def __init__(self, sftp, metrics=None, reconnect=None):
         self.sftp = sftp
         self.metrics = metrics if metrics is not None else DeploymentMetrics()
         self.content_staging = set()
+        self.lock_owner = None
+        self.release_recorded = False
+        self.reconnect = reconnect
         home = PurePosixPath(self.call("normalize", sftp.normalize, "."))
         if not home.is_absolute():
             raise ValueError("SFTP home is not an absolute path")
@@ -306,7 +402,7 @@ class RemoteSite:
     def transfer(self, path, direction, size):
         relative = path.relative_to(self.root)
         name = relative.parts[0]
-        control = name in {MANIFEST, PENDING, OPERATION_LOCK} or name.startswith(".world-illustrated-stage-")
+        control = name in {MANIFEST, PENDING, OPERATION_LOCK, CSS_RETENTION} or name.startswith(".world-illustrated-stage-")
         content = path in self.content_staging or not control
         self.metrics.transfers[f"{'content' if content else 'control'}_{direction}"] += size
 
@@ -358,7 +454,7 @@ class RemoteSite:
         return parent
 
     def destination(self, path, create=False):
-        relative = PurePosixPath(path if path in {PENDING, OPERATION_LOCK} else managed_path(path))
+        relative = PurePosixPath(path if path in {PENDING, OPERATION_LOCK, CSS_RETENTION} else managed_path(path))
         parent = self.directory(str(relative.parent), create)
         return None if parent is None else parent / relative.name
 
@@ -424,12 +520,69 @@ class RemoteSite:
         # An interrupted acquisition can leave a stale lock. Never remove a lock
         # whose creation or ownership is uncertain, even after losing the connection.
         self.stage_file(path, owner)
+        self.lock_owner = owner
+        self.release_recorded = False
         try:
             yield
         finally:
-            if self.read_file(path) != owner:
-                raise ValueError("Production operation lock no longer belongs to this process")
-            self.remove_file(path)
+            try:
+                self.release_operation_lock()
+            finally:
+                self.lock_owner = None
+                self.release_recorded = False
+
+    def release_operation_lock(self):
+        try:
+            self.require_operation_lock()
+            self.remove_file(self.root / OPERATION_LOCK)
+        except Exception as error:
+            if not self.release_recorded:
+                raise
+            # A cleanup can lose the SFTP connection after the protected
+            # release record has already succeeded. Reconnect solely to
+            # release our original lock, never to acquire a new one.
+            print(f"::warning::Could not release the completed operation lock: {error}", flush=True)
+            try:
+                if self.reconnect is None:
+                    raise ValueError("No SFTP reconnection available")
+                with self.reconnect() as sftp:
+                    remote = RemoteSite(sftp, self.metrics)
+                    if remote.root != self.root:
+                        raise ValueError("SFTP document root changed while reconnecting")
+                    observed = remote.read(OPERATION_LOCK)
+                    if observed is not None:
+                        if observed != self.lock_owner:
+                            raise ValueError("Production operation lock no longer belongs to this process")
+                        remote.remove_file(remote.root / OPERATION_LOCK)
+                    print("Confirmed completed operation lock removal after SFTP reconnection", flush=True)
+            except Exception as retry_error:
+                print(f"::warning::Could not confirm lock removal after the successful release: {retry_error}. "
+                      "Follow the documented stale-lock recovery procedure before retrying cleanup.", flush=True)
+
+    def require_operation_lock(self):
+        if self.lock_owner is None or self.read(OPERATION_LOCK) != self.lock_owner:
+            raise ValueError("Production operation lock no longer belongs to this process")
+
+    def write_retention(self, previous, entries):
+        data = json_bytes(entries)
+        if data == previous:
+            return
+        stage = self.root / f".world-illustrated-stage-{uuid.uuid4().hex}"
+        print(f"Staging stylesheet retention registry in {stage.name}", flush=True)
+        self.mkdir(stage, mode=0o700)
+        temporary = stage / "retention"
+        try:
+            self.stage_file(temporary, data)
+            if self.read(CSS_RETENTION) != previous:
+                raise ValueError("Stylesheet retention registry changed during staging")
+            self.rename(temporary, self.root / CSS_RETENTION, overwrite=previous is not None)
+            if self.read(CSS_RETENTION) != data:
+                raise ValueError("Stylesheet retention registry verification failed")
+        finally:
+            self.remove_file(temporary)
+            self.require_directory(stage)
+            self.require_parent(stage)
+            self.call("rmdir", self.sftp.rmdir, str(stage))
 
     def verify_directories(self, expected):
         for path, states in expected.items():
@@ -454,15 +607,20 @@ class RemoteSite:
                 self.require_directory(directory)
                 self.call("rmdir", self.sftp.rmdir, str(directory))
 
-    def verify_restored_directories(self, previous_directories):
+    def verify_restored_directories(self, previous_directories, *, independent_assets=False):
         for path, existed in previous_directories.items():
             directory = self.directory(path)
+            if independent_assets and path == "assets":
+                # The shared retention directory may exist or be absent. The
+                # lookup above still rejects a substituted directory or symlink.
+                continue
             if existed and directory is None:
                 raise ValueError(f"Previously existing directory disappeared: {path}")
             if not existed and directory is not None and not self.directory_entries(directory):
                 raise ValueError(f"Empty directory remains after recovery: {path}")
 
-    def apply(self, files, expected, marker, allowed_pending, expected_directories, before_apply=None):
+    def apply(self, files, expected, marker, allowed_pending, expected_directories, before_apply=None,
+              *, active_css=None, retain_css=False):
         # All new contents are uploaded and verified before changing any live file.
         stage = self.root / f".world-illustrated-stage-{uuid.uuid4().hex}"
         print(f"Staging files in {stage.name}", flush=True)
@@ -502,6 +660,11 @@ class RemoteSite:
             if require_transaction(self, allowed_pending) is None:
                 self.rename(marker_file, self.root / PENDING, overwrite=False)
             require_transaction(self, {marker})
+            if retain_css:
+                activate_stylesheets(self, active_css)
+            if active_css is not None:
+                if active_css not in files:
+                    self.verify({active_css: stylesheet.path_digest(active_css)})
 
             # Assets first, catalogs and root later, release manifest last.
             order = sorted(files, key=lambda path: (
@@ -519,9 +682,24 @@ class RemoteSite:
                 if data is None:
                     self.remove_file(destination)
                 else:
-                    self.rename(staged[path], destination)
+                    version = stylesheet.path_digest(path)
+                    if version is not None and path == active_css:
+                        # The immutable URL may already exist from a previous
+                        # release. Never overwrite it, even after a race.
+                        self.rename(staged[path], destination, overwrite=False)
+                        if digest(self.read(path)) != version:
+                            raise ValueError(f"Published stylesheet verification failed: {path}")
+                    else:
+                        self.rename(staged[path], destination)
             with self.metrics.phase("verification"):
-                self.verify({path: digest(data) for path, data in files.items()})
+                checksums = {path: digest(data) for path, data in files.items()}
+                # Reused and displaced immutable versions were deliberately
+                # omitted from the upload/removal set, but must remain intact.
+                for path, observed in expected.items():
+                    version = stylesheet.path_digest(path)
+                    if path not in files and version is not None and observed == {version}:
+                        checksums[path] = version
+                self.verify(checksums)
         finally:
             # Never follow a changed ancestor, even when cleaning up a failure.
             for path in temporary:
@@ -537,8 +715,100 @@ class RemoteSite:
                 raise ValueError(f"Published file verification failed: {path}")
 
 
+def read_retention(remote):
+    raw = remote.read(CSS_RETENTION)
+    entries = json.loads(raw, object_pairs_hook=unique_object) if raw is not None else {}
+    if not isinstance(entries, dict):
+        raise ValueError("Invalid stylesheet retention registry")
+    for path, inactive_since in entries.items():
+        if stylesheet.path_digest(path) is None or not isinstance(inactive_since, str):
+            raise ValueError(f"Invalid stylesheet retention entry: {path!r}")
+        try:
+            moment = datetime.fromisoformat(inactive_since)
+        except ValueError as error:
+            raise ValueError(f"Invalid stylesheet deactivation time: {path!r}") from error
+        if moment.utcoffset() != timedelta(0) or moment.isoformat() != inactive_since:
+            raise ValueError(f"Expected a canonical UTC stylesheet deactivation time: {path!r}")
+    return raw, entries
+
+
+def activate_stylesheets(remote, target):
+    raw, entries = read_retention(remote)
+    previous = dict(entries)
+    manifest = remote.read(MANIFEST)
+    current = stylesheet.active_path(previous_files(manifest), allow_legacy=True) if manifest is not None else None
+    # Neither the current CSS nor the target CSS may expire. Clearing these
+    # timestamps before replacing live files also handles a reused version
+    # that becomes referenced by partially published HTML.
+    for path in (current, target):
+        entries.pop(path, None)
+    if entries != previous:
+        remote.write_retention(raw, entries)
+
+
+def finish_stylesheet_transition(remote, plan, state, *, refresh=False, now=None):
+    raw, entries = read_retention(remote)
+    previous = dict(entries)
+    moment = now if now is not None else datetime.now(timezone.utc)
+    active = plan_stylesheet(plan, state)
+    if active is not None:
+        entries.pop(active, None)
+    for path in plan["before"]:
+        version = immutable_stylesheet(plan, path)
+        if version is None or path == active:
+            continue
+        data = remote.read(path)
+        if data is None:
+            continue
+        if digest(data) != version:
+            raise ValueError(f"Retained stylesheet differs from its filename: {path}")
+        if refresh or path not in entries:
+            entries[path] = moment.isoformat()
+    if entries != previous:
+        remote.write_retention(raw, entries)
+
+
+def cleanup_stylesheets(remote, manifest_checksum, *, now=None, remove_empty_assets=False):
+    remote.require_operation_lock()
+    require_transaction(remote, {None})
+    manifest = remote.read(MANIFEST)
+    if digest(manifest) != manifest_checksum:
+        raise ValueError("Active release manifest changed before stylesheet cleanup")
+    active_files = previous_files(manifest)
+    raw, entries = read_retention(remote)
+    previous = dict(entries)
+    moment = now if now is not None else datetime.now(timezone.utc)
+    for path, inactive_since in sorted(previous.items()):
+        if path in active_files or moment - datetime.fromisoformat(inactive_since) < CSS_RETENTION_PERIOD:
+            continue
+        remote.require_operation_lock()
+        require_transaction(remote, {None})
+        if remote.read(MANIFEST) != manifest:
+            raise ValueError("Active release manifest changed during stylesheet cleanup")
+        try:
+            data = remote.read(path)
+            if data is not None:
+                if digest(data) != stylesheet.path_digest(path):
+                    raise ValueError("retained bytes do not match the filename")
+                remote.remove_file(remote.destination(path))
+                if remote.read(path) is not None:
+                    raise ValueError("stylesheet still exists after cleanup")
+            del entries[path]
+            print(f"Cleaned up expired stylesheet {path}", flush=True)
+        except (OSError, ValueError) as error:
+            print(f"::warning::Stylesheet cleanup failed for {path}: {error}", flush=True)
+    if entries != previous:
+        remote.write_retention(raw, entries)
+    if remove_empty_assets:
+        remote.require_operation_lock()
+        require_transaction(remote, {None})
+        if remote.read(MANIFEST) != manifest:
+            raise ValueError("Active release manifest changed during stylesheet cleanup")
+        remote.remove_created_directories({"assets": False})
+
+
 @contextmanager
-def connect(metrics=None):
+def sftp_connection():
     import paramiko
 
     key = paramiko.Ed25519Key.from_private_key(io.StringIO(os.environ["SFTP_PRIVATE_KEY"]))
@@ -551,7 +821,13 @@ def connect(metrics=None):
         client.get_transport().set_keepalive(15)
         with client.open_sftp() as sftp:
             sftp.get_channel().settimeout(60)
-            yield RemoteSite(sftp, metrics)
+            yield sftp
+
+
+@contextmanager
+def connect(metrics=None):
+    with sftp_connection() as sftp:
+        yield RemoteSite(sftp, metrics, reconnect=sftp_connection)
 
 
 def validate_run(run_id, run_attempt):
@@ -573,8 +849,11 @@ def prepare(remote, site, backup, commit, artifact_digest, run_id, run_attempt, 
     before = {path: old.get(path) for path in paths}
     after = {path: new_checksums.get(path) for path in paths}
     before[MANIFEST], after[MANIFEST] = digest(old_manifest), digest(manifest)
-    plan = {"schema": DELTA_SCHEMA, "commit": commit, "run_id": run_id,
+    schema = RETAINED_CSS_SCHEMA if any(stylesheet.path_digest(path) is not None for path in paths) else DELTA_SCHEMA
+    plan = {"schema": schema, "commit": commit, "run_id": run_id,
             "run_attempt": run_attempt, "before": before, "after": after}
+    if schema == RETAINED_CSS_SCHEMA:
+        read_retention(remote)
     remote.metrics.plan(plan)
     affected = affected_paths(plan)
     contents = {MANIFEST: old_manifest}
@@ -583,6 +862,12 @@ def prepare(remote, site, backup, commit, artifact_digest, run_id, run_attempt, 
         if path in old:
             if digest(data) != old[path]:
                 raise ValueError(f"Published release differs from its manifest: {path}. Restore the backup first.")
+        elif immutable_stylesheet(plan, path) is not None:
+            if data is not None and digest(data) != new_checksums[path]:
+                raise ValueError(f"Existing content-addressed stylesheet differs from its filename: {path}")
+            # Physical presence is independent of the previous release manifest.
+            # The prior active CSS is still backed up when its URL changes.
+            continue
         elif data is not None:
             if old_manifest is not None or path != "index.html" or b"noindex" not in data.lower():
                 raise ValueError(f"Unmanaged file would be overwritten: {path}")
@@ -610,10 +895,10 @@ def load_backup(backup):
     fields = {"commit", "run_id", "run_attempt", "before", "after", "directories"}
     if not isinstance(plan, dict) or set(plan) not in (fields, fields | {"schema"}):
         raise ValueError("Invalid recovery plan structure")
-    if "schema" in plan and (type(plan["schema"]) is not int or plan["schema"] != DELTA_SCHEMA):
+    if "schema" in plan and (type(plan["schema"]) is not int or not is_delta_plan(plan)):
         raise ValueError("Unsupported recovery plan schema")
     expected_entries = {"plan.json", "files"}
-    if plan.get("schema") == DELTA_SCHEMA:
+    if is_delta_plan(plan):
         expected_entries.add("manifest-after.json")
     if {path.name for path in backup.iterdir()} - expected_entries:
         raise ValueError("Unexpected recovery backup inventory")
@@ -630,6 +915,9 @@ def load_backup(backup):
                 raise ValueError("Invalid recovery checksum")
         if before[path] is None and after[path] is None:
             raise ValueError(f"Unexpected empty recovery entry: {path}")
+    has_versioned_css = any(stylesheet.path_digest(path) is not None for path in before)
+    if has_versioned_css != (plan.get("schema") == RETAINED_CSS_SCHEMA):
+        raise ValueError("Recovery plan schema does not match the stylesheet retention contract")
 
     # Verify the plan against the exact saved file inventory, not just entries
     # that happen to be listed in the plan.
@@ -656,7 +944,7 @@ def load_backup(backup):
     intended = release_manifest(new_files, plan["commit"])
     if digest(intended) != after[MANIFEST]:
         raise ValueError("Recovery plan differs from the intended release manifest")
-    if plan.get("schema") == DELTA_SCHEMA:
+    if is_delta_plan(plan):
         intended_path = backup / "manifest-after.json"
         if (intended_path.is_symlink() or not intended_path.is_file()
                 or intended_path.read_bytes() != intended):
@@ -692,15 +980,23 @@ def publish(remote, site, backup, commit, artifact_digest, before_apply=None):
         new[MANIFEST] = manifest
         require_transaction(remote, {None})
         remote.metrics.plan(plan)
-        after = {path: new.get(path) for path in sorted(affected_paths(plan))}
-        for path, data in after.items():
-            if digest(remote.read(path)) != plan["before"][path]:
-                raise ValueError(f"Site artifact or remote state changed after backup: {path}")
+        if plan.get("schema") == RETAINED_CSS_SCHEMA:
+            read_retention(remote)
+        after, expected = changes_for_operation(remote, plan, ("before",), new,
+                                                 mismatch="Site artifact or remote state changed after backup")
         expected_directories = {path: {existed} for path, existed in plan["directories"].items()}
+        # Snapshot the shared retention directory's current existence rather
+        # than its historical existence. Every affected file has still been
+        # checked against the plan, and staging must preserve that snapshot.
+        if assets_directory_is_independent(plan) and "assets" in expected_directories:
+            expected_directories["assets"] = {remote.directory_present("assets")}
         remote.verify_directories(expected_directories)
-    remote.apply(after, {path: {plan["before"][path]} for path in after},
+        active = plan_stylesheet(plan, "after")
+        active_css = active if active in expected and immutable_stylesheet(plan, active) else None
+    remote.apply(after, expected,
                  transaction_marker(plan), {None}, expected_directories,
-                 (lambda: before_apply(plan)) if before_apply is not None else None)
+                 (lambda: before_apply(plan)) if before_apply is not None else None,
+                 active_css=active_css, retain_css=plan.get("schema") == RETAINED_CSS_SCHEMA)
     print(f"Published and verified {commit}; awaiting HTTP verification")
 
 
@@ -719,34 +1015,42 @@ def restore(remote, backup, before_apply=None):
                 raise ValueError("Remote release manifest differs from both recovery states")
         else:
             states = ("before", "after")
-        expected = {path: {plan[state][path] for state in states} for path in contents}
-        for path, checksums in expected.items():
-            if digest(remote.read(path)) not in checksums:
-                raise ValueError(f"Remote file differs from both recovery states: {path}")
+        if plan.get("schema") == RETAINED_CSS_SCHEMA:
+            read_retention(remote)
+        updates, expected = changes_for_operation(remote, plan, states, contents,
+                                                   mismatch="Remote file differs from both recovery states")
         directories = plan["directories"]
         expected_directories = {path: {True} if existed else {False, True}
                                 for path, existed in directories.items()}
+        if assets_directory_is_independent(plan) and "assets" in expected_directories:
+            expected_directories["assets"] = {remote.directory_present("assets")}
         remote.verify_directories(expected_directories)
-    remote.apply(contents, expected, marker, {None, marker}, expected_directories,
-                 (lambda: before_apply(plan)) if before_apply is not None else None)
+        active = plan_stylesheet(plan, "before")
+        active_css = active if active in expected and immutable_stylesheet(plan, active) else None
+    remote.apply(updates, expected, marker, {None, marker}, expected_directories,
+                 (lambda: before_apply(plan)) if before_apply is not None else None,
+                 active_css=active_css, retain_css=plan.get("schema") == RETAINED_CSS_SCHEMA)
     remote.remove_created_directories(directories)
-    remote.verify_restored_directories(directories)
+    remote.verify_restored_directories(directories, independent_assets=assets_directory_is_independent(plan))
     print(f"Restored the site state before deployment of {plan['commit']}; awaiting HTTP verification")
 
 
-def finish(remote, backup, state):
+def finish(remote, backup, state, *, refresh_retirement=False, allow_missing_retired=False):
     plan, _ = load_backup(backup)
     marker = transaction_marker(plan)
     require_transaction(remote, {None, marker})
     remote.metrics.plan(plan, state)
     with remote.metrics.phase("verification"):
-        remote.verify({path: plan[state][path] for path in affected_paths(plan)})
+        verify_release_files(remote, plan, state, allow_missing_retired=allow_missing_retired)
         if state == "before":
-            remote.verify_restored_directories(plan["directories"])
+            remote.verify_restored_directories(plan["directories"],
+                                               independent_assets=assets_directory_is_independent(plan))
         else:
             # Each directory was present before or contains a new managed file.
             remote.verify_directories({path: {True} for path in plan["directories"]})
     with remote.metrics.phase("finalization"):
+        if plan.get("schema") == RETAINED_CSS_SCHEMA:
+            finish_stylesheet_transition(remote, plan, state, refresh=refresh_retirement)
         if require_transaction(remote, {None, marker}) is not None:
             remote.remove_file(remote.root / PENDING)
     print(f"Completed production transaction for run {plan['run_id']} attempt {plan['run_attempt']}")
