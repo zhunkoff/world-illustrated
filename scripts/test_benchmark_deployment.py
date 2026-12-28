@@ -3,6 +3,7 @@
 import argparse
 import copy
 from dataclasses import replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -1062,8 +1063,15 @@ class BenchmarkTests(unittest.TestCase):
             self.assertFalse((checkout / "build").exists())
         # A failure inside the snapshot child proves it inherited the parent's
         # lock rather than creating a second report or trying to reacquire it.
-        with patch.object(launcher, "REPOSITORY", checkout), patch.object(launcher, "initial_report", wraps=launcher.initial_report) as initial:
-            result = launcher.run_snapshot([*argv, "--commit", "invalid"])
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as child_stderr:
+            run_child = partial(subprocess.run, stderr=child_stderr)
+            with patch.object(launcher, "REPOSITORY", checkout), \
+                    patch.object(launcher, "initial_report", wraps=launcher.initial_report) as initial, \
+                    patch.object(launcher.subprocess, "run", side_effect=run_child) as child:
+                result = launcher.run_snapshot([*argv, "--commit", "invalid"])
+            child_stderr.seek(0)
+            self.assertIn("Invalid source SHA", child_stderr.read())
+        child.assert_called_once()
         self.assertNotEqual(result, 0)
         initial.assert_called_once()
         report = json.loads(args.output.read_bytes())
