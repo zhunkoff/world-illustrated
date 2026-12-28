@@ -337,3 +337,217 @@ gh api "repos/zhunkoff/world-illustrated/deployments/$deployment_id/statuses" --
 ```
 
 Match the deployment status log URL to the exact run job because retries and multiple workflow runs can share a SHA.
+
+## Issue #149 — Deployment latency optimization (28 December 2026)
+
+The production repeat publication above established a 148 s active-job baseline, including 123.386 s inside the two scripts and recovery-artifact handoff, against the 120 s target. The measured staging/publication and preparation/backup phases consumed 72.778 s combined. The production summary counted 411 `lstat` and `normalize` operations out of 522 client SFTP calls. A local replay of the protected lifecycle identified 37 GitHub API calls (35 GET and two POST) and six public HTTP requests. It did not measure the individual durations of those production requests. The dependency installation step in the active production job took 15 s. The historical build job ran from 07:04:19 to 07:16:01 UTC (702 s), followed by 22 s between build completion and the protected deployment job start at 07:16:23 UTC. That gap includes approval and scheduling; the available job timestamps do not isolate the approval wait. The deployment job completed at 07:18:51 UTC (148 s active). Build/runtime preparation and approval waiting are outside the 120 s active-job interval; runtime download, load and initialization inside the approved job are included.
+
+The follow-up implementation adds the following measurements and changes, including the corrections from all five review rounds.
+
+- The deployment summary retains per-command, per-phase operation counts, exceptions, minimum, median, 95th percentile, maximum, summed durations and the union of elapsed intervals. It measures SFTP operations (including file-handle closure), SSH authentication/session setup, GitHub API endpoint classes and DNS/TCP/TLS connection setup, and HTTPS attempts and retry waits. Expected missing-file SFTP results can be counted as exceptions. Request arguments, URLs and credentials are excluded from the timing evidence. The active deployment job still includes runner setup, artifact downloads, runtime initialization and the script invocations. GitHub job and step timestamps supply the timing of work outside the scripts. The measured script interval now includes timing-statistics aggregation; a controlled-clock regression test verifies this boundary.
+- Root-level reads reuse the immediate parent validation performed by `read_file`; directory traversal validates an existing component from the same fresh `lstat` result and checks its canonical path with `normalize`. The rename preflight validates a shared parent once immediately before the rename. Fresh checks of types, symlinks, canonical parents around actual reads and mutations, staging read-backs, checksums, lock ownership and release/transaction states remain part of the operation. Unchanged public content remains outside the transfer and backup set.
+- The protected deployment uses a persistent, authenticated HTTPS connection in an isolated worker process. The parent enforces a single 60 s deadline for the call across worker startup, DNS, TCP/TLS, response transfer and at most one retry after a GET transport failure. On a timeout it terminates and reaps the worker, including when DNS is blocked in native code; an uncertain POST is never replayed. Bounded worker teardown follows deadline expiration. The process receives only the API token and necessary non-secret runtime settings; SFTP credentials stay with the protected parent. The private IPC channel carries bounded metadata frames, and the parent records complete supervised call timing plus individual worker request and connection intervals, including observed unfinished attempts on timeout. Existing protected workflow/job, release and recovery-plan identity checks remain in place. Regression tests exercise actual loopback connection reuse, slow response expiration, the shared retry budget, a worker blocked in DNS, an incomplete IPC frame and oversized frames. The controlled DNS probe below additionally confirms the behavior against an actual local resolver. Recovery source-run and artifact lookup use the same timed client with strict identity and digest checks. The preparation step publishes its summary to stderr and the job step summary and persists the metrics before returning, including upon a failed lookup or when restoration never starts. Tests exercise a successful lookup and a transport failure with a retry, with the output fields kept separate. Local/manual execution retains `gh`. The isolated benchmark continues to use in-memory release records, so actual production API and TLS durations remain a production measurement.
+- The canonical pages and exact active stylesheet URL are checked concurrently first. Their success permits the affected-path verification, with at most eight outstanding checks and no further scheduling after a failure. First-failure publication, scheduling, and admission of each HTTP attempt share a lock. Admission occurs at the timing entry boundary, before network work and before the attempted GET is counted. An admitted request can finish concurrently; a rejected attempt contributes no GET and retry backoff is interruptible. Tests verify the failed canonical gate leaves the affected workload unstarted, a failed affected check leaves subsequent work unscheduled, a concurrent transient failure stops retrying during backoff, and a worker paused during initialization of its second GET is rejected when it resumes after the canonical failure. The original failure and pending transaction remain intact. The initial manifest response completes before the other requests begin, and the final manifest check follows completion of all successful responses. Worker and host independently validate the manifest brackets, required response identities and body lengths. The fourth-review validator requires all canonical-page and exact active stylesheet responses to finish before affected-path requests in both event order and observed intervals. For publication and recovery it identifies the active CSS from the corresponding release state; the cache-busting and exact checks of the retained version remain affected-path work. It checks consistency of client/server sequence marks with the independent observation windows without assuming identical start order for concurrent workers. The eight-worker concurrency limit is enforced in event order, native intervals and instrumented GET intervals. Four new regression tests simulate reordered canonical and affected checks, distinguish active and retained CSS in both directions, accept eight and reject nine concurrent requests independently in all three views, and reject sequence marks that contradict non-overlapping native intervals. The exact previously accepted mutations of a real single-file and CSS sample were also rejected in memory. The fifth-review validator assigns instrumented GET intervals to the initial manifest, canonical-page/active-CSS gate, affected-path group and final manifest using chronological boundaries and the verified group counts. It requires disjoint stages and matches native observations one-to-one within the corresponding group, permitting concurrent and differently ordered intervals inside each group. This closes the gap where a logically impossible overlap in the instrumentation alone could otherwise pass while native intervals and event order remain correct. Two new regression tests recompute valid statistics after extending intervals across each of the three stage boundaries in either direction, and distinguish active and retained stylesheet timing groups for publication and recovery. The previously accepted manifest and canonical-gate mutations of actual fourth-round data were rejected in memory. An initial regression run detected a change in diagnostic precedence for the scalability check; the prior host validation order was preserved before any final measurements, and the complete profile suite was rerun successfully.
+- The worker records actual operation intervals and inclusive phase spans alongside separate native SFTP client call intervals, SSH connection/session intervals and independently observed HTTP response time intervals. Worker and host reconstruct disjoint phase windows, recompute counts, exception counts, extrema, median, nearest-rank p95, duration sums and interval unions, match each timed call with its independently observed interval, verify non-overlap for serial SFTP/SSH and across subsystems, require successful SSH connection before opening the SFTP session and session setup before any SFTP or HTTP call, require preparation and staging SFTP calls to precede public verification, and verify chronological bracketing by the HTTP manifest intervals. Reports use compact JSON to reduce the overhead of repeated report writes with the extra evidence. Tests reject missing timing evidence, impossible statistics, fabricated exception counts, HTTP intervals moved before SSH setup, overlapping serial subsystem intervals and inconsistent phase windows. The third-review host regression also shifts both independently observed and instrumented intervals together while preserving individual durations, aggregates and valid phase windows. It checks reversed SSH setup, failed connection evidence, SSH after all SFTP/HTTP, HTTP before SSH, and HTTP before staging. All are rejected for the intended chronology constraint.
+- The normal CI runtime job now packages, reloads and authenticates the actual image archive with the same production wrapper, exercises a real non-root invocation with writable run-data and read-only source, and runs its offline test suite against the verified image. Image pulls are disabled during wrapper execution with `--pull=never`; production retains its protected credentials and artifact identity checks.
+
+The final DNS probe used the pinned reference container with external networking disabled and a loopback DNS server that dropped all queries. The raw log is `dns-probe.log` in the final evidence directory.
+
+```text
+Deadline 1.0s, elapsed 1.014 DNS packets 2 worker reaped True
+Timing counts: {'GET deployments': (1, 1), 'call': (1, 1), 'connect': (1, 1)}
+```
+
+A separate local loopback HTTP/1.1 probe compared the direct client and supervised worker using identical requests, with three independent connections per implementation and 20 reused requests after the first request on each connection. Each trial retained the same peer for all 21 requests. This measures local worker startup and IPC overhead without external DNS, TLS or GitHub traffic.
+
+| Client | First request times (s) | Reused request median (ms) | Reused request p95 (ms) |
+| --- | --- | ---: | ---: |
+| direct | 0.004 / 0.001 / 0.001 | 0.121 | 0.187 |
+| supervised_worker | 0.134 / 0.130 / 0.130 | 0.206 | 0.305 |
+
+The full local observations are retained in `api-worker-overhead.log`. Real GitHub HTTPS latency and net active-job benefit still require approved production measurements.
+
+### Prepared deployment runtime
+
+The [deployment runtime recipe](../deploy-env/Dockerfile) uses `debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` and the same signed Debian snapshot (`20261225T000000Z`) as the reference build. The separate runtime job builds, packages, reloads and verifies the image before production approval, and supplies the artifact ID, archive SHA-256 and immutable image ID to the protected job. The job authenticates the archive and loaded image, including its `linux/amd64` identity, then invokes publication or recovery with a read-only source checkout, a dedicated writable backup/metrics directory and the protected job's credentials. The normal workflow no longer runs a network package installation inside the active deployment job.
+
+| Current local runtime CI measurement | Observed value |
+| --- | ---: |
+| Build the locked deployment runtime | 1.663 s |
+| Package the deployment runtime | 2.271 s |
+| Verify the packaged runtime through the protected wrapper | 1.202 s |
+| Verify the deployment runtime without network access | 13.587 s |
+| Image size (uncompressed) | 167,954,745 B |
+| Compressed archive | 64,815,037 B |
+| Offline runtime tests | 126 passed (12.720 s) |
+
+The final local runtime image ID was `sha256:7093ab897c392470c1a5da8d8db7fee5ac263700b9e026c65bfa9ac33c6101a8` and the tested archive SHA-256 was `97b2f4efa25057641c6538d5a8a688b5956cecc93bee93aa455842c2a83a41fd`. It contained Python 3.13.5, Paramiko 3.5.1 and GitHub CLI 2.46.0, with its installed package inventory recorded in the image. Every runtime workflow shell step was executed locally from the workflow definition with separate runner-temporary and step-summary files and without production credentials. The offline test tmpfs permits execution for the test-only Docker substitute. The production wrapper retains its restricted tmpfs. The final runtime job was repeated after the fifth review corrections. The actual archive was loaded via the production wrapper after removing its build tag, its non-root command wrote the expected recovery timing file, and the same loaded image passed the offline test suite. Runtime unit tests also reject incorrect archive SHA-256 and image identity and verify that the image cannot be pulled during execution.
+
+Recipe SHA-256 was `a2d8b2b0ad9c37d5d7d48c8eb18a33010c5f9e25352b0ed1dead3e89c8cd1fa0`. Debian snapshot configuration SHA-256 was `b88aec53b419e711dba6d3094e773548a22ea43549d255ade1aad284738fb76d`. Runtime wrapper SHA-256 was `955fdf55d57681d039b78f0bffc869e0d3999d11e1744ec8f9b1183e81e3fbe3`. Runtime workflow SHA-256 was `56006cb5998e4d91a81840353ffc12e7ba2c32b01f31c8f0b71b17c8ae05fd9d`.
+
+The local setup observations used Docker Desktop on the Apple M3 Pro under `linux/amd64` emulation with its existing image/layer cache. The initial pre-review experiments measured a 40 s runtime build and verified local loads of 0.704, 0.776 and 0.681 s; they are retained separately in the earlier evidence directory. The final round-trip step includes removing the build tag, archive authentication/load, protected-wrapper startup and checking its output. GitHub artifact transfer and native runner loading/startup time remain unmeasured on production. Preparing the image before approval moves dependency download and installation outside the active deployment job. The production target includes the download, load and startup cost there.
+
+### Isolated before/after comparison
+
+The immutable baseline is the complete previously verified 63-sample matrix of an independent `git archive` of the branch base `eedf6d9ba8320af20d5ab092e36b6be1ea35e1fe`. The full optimized matrix was repeated after the review corrections using the final source-only snapshot. Both used the same reference benchmark image ID `sha256:69c8bb2a751d8b36d636c9ee444f4c2c14f051571f8dbe3b0120864611bb0bf4`, the same authenticated [CI source artifact 17974147429](https://github.com/zhunkoff/world-illustrated/actions/runs/52102704280/artifacts/17974147429) for `235116f5b912fafc82fa6329fde5bdf77e55a2d0` (archive SHA-256 `cd30cba8b5383c07168d61685efc09b2dff8fb6042ebc9ceb132c9f562737c85`), and the same scenario definitions, fixtures, scaling and network settings as Issue #120. The source fixture contained 128 files, all with distinct SHA-256 digests and inodes, totaling 25,157,720 bytes. Both matrices ran sequentially in disposable containers. Some lightweight local tests overlapped part of the original baseline. The final matrix ran without a concurrent benchmark or CI build. Four additional final smoke samples passed and are excluded from the comparison. The second review round initially rejected a preflight smoke because the new API transport module was missing from the worker's code hash inventory; that excluded evidence remains in `build/issue-149-review-round2.PwQoTK/preflight-optimized/`. The corrected previous 63-sample matrix passed the new interval validator before the third-round measurements. The third-round 63-sample matrix and four smoke samples passed the newly enforced gate, event-order and concurrency checks before the fourth-round measurements. The fourth and fifth reviews changed benchmark validation and regression fixtures, without changing production deployment operations or the measured script boundary. The fourth-round 63-sample matrix and four smoke samples passed the final stage-partitioned validation before the fifth-round measurements. All reported final optimized samples were measured using the final source identity.
+
+Each matrix includes 48 loopback samples (three repetitions), 12 current-size nominal 6 ms WAN samples (two repetitions), two additional scale samples in the same WAN profile and one nominal 20 ms CSS sample. The active interval is the benchmark's publication (or recovery) interval, including the local recovery-artifact handoff when applicable. It excludes CI runner startup and actual artifact-service, GitHub API and production hosting delays. Both implementations used real OpenSSH/SFTP and the same local HTTP server; GitHub records and statuses remained simulated. Timing collection, aggregation, independent observations and serialization of interval evidence into the sample structure are included in the final measured optimized interval. Independent evidence validation and JSON file serialization remain outside the timed interval; compact JSON reduces report-write overhead. The baseline uses the original instrumentation and does not contain the new per-operation evidence.
+
+The observed times and SFTP operation counts were as follows. The recovery rows describe the three interrupted-publication samples' separate recovery operations, so they do not add to the sample count.
+
+| Profile | Materials | Scenario | Before individual times (s) | After individual times (s) | Median before → after (s) | SFTP calls before → after |
+| --- | ---: | --- | --- | --- | --- | ---: |
+| loopback | 15 | Repeat | 0.720 / 0.676 / 0.674 | 0.689 / 0.710 / 0.679 | 0.676 → 0.689 | 522 → 463 |
+| loopback | 15 | Single file | 0.674 / 0.667 / 0.993 | 0.704 / 0.692 / 0.684 | 0.674 → 0.692 | 633 → 562 |
+| loopback | 15 | Median bilingual update | 4.780 / 4.538 / 4.488 | 4.571 / 4.547 / 4.549 | 4.538 → 4.549 | 1,850 → 1,655 |
+| loopback | 15 | Interrupted publication | 3.344 / 3.299 / 3.293 | 3.297 / 3.355 / 3.400 | 3.299 → 3.355 | 1,121 → 1,014 |
+| loopback | 15 | Recovery | 3.848 / 3.826 / 3.822 | 3.899 / 3.882 / 3.853 | 3.826 → 3.882 | 1,561 → 1,400 |
+| loopback | 15 | Largest bilingual update | 17.811 / 18.003 / 18.023 | 18.360 / 18.383 / 18.288 | 18.003 → 18.360 | 1,850 → 1,655 |
+| loopback | 15 | Bilingual addition | 3.169 / 3.192 / 3.125 | 3.196 / 3.245 / 3.214 | 3.169 → 3.214 | 1,837 → 1,646 |
+| loopback | 16 | Bilingual removal | 2.411 / 2.384 / 2.414 | 3.511 / 2.549 / 2.596 | 2.411 → 2.596 | 1,897 → 1,676 |
+| loopback | 15 | CSS | 2.340 / 3.543 / 2.401 | 2.297 / 3.321 / 2.257 | 2.401 → 2.297 | 6,706 → 5,936 |
+| loopback | 100 | Repeat | 2.013 / 2.012 / 2.058 | 2.047 / 2.024 / 2.022 | 2.013 → 2.024 | 522 → 463 |
+| loopback | 100 | Single file | 2.072 / 2.138 / 1.969 | 2.052 / 2.075 / 2.008 | 2.072 → 2.052 | 633 → 562 |
+| loopback | 100 | Median bilingual update | 5.903 / 5.847 / 5.826 | 6.115 / 5.978 / 6.063 | 5.847 → 6.063 | 1,850 → 1,655 |
+| loopback | 100 | Largest bilingual update | 19.152 / 19.088 / 19.171 | 19.946 / 19.772 / 19.473 | 19.152 → 19.772 | 1,850 → 1,655 |
+| loopback | 1000 | Repeat | 24.349 / 23.814 / 24.177 | 23.830 / 20.231 / 19.031 | 24.177 → 20.231 | 522 → 463 |
+| loopback | 1000 | Single file | 28.475 / 23.421 / 21.229 | 21.833 / 20.143 / 19.680 | 23.421 → 20.143 | 633 → 562 |
+| loopback | 1000 | Median bilingual update | 24.993 / 24.924 / 23.622 | 24.492 / 23.343 / 24.309 | 24.924 → 24.309 | 1,850 → 1,655 |
+| loopback | 1000 | Largest bilingual update | 39.079 / 37.009 / 36.344 | 37.675 / 37.387 / 37.134 | 37.009 → 37.387 | 1,850 → 1,655 |
+| wan-6ms | 15 | Repeat | 6.662 / 6.612 | 6.975 / 6.894 | 6.637 → 6.935 | 522 → 463 |
+| wan-6ms | 15 | Single file | 7.982 / 8.188 | 8.255 / 8.229 | 8.085 → 8.242 | 633 → 562 |
+| wan-6ms | 15 | Median bilingual update | 38.196 / 38.467 | 41.477 / 40.310 | 38.331 → 40.894 | 1,850 → 1,655 |
+| wan-6ms | 15 | Largest bilingual update | 102.418 / 102.181 | 109.372 / 109.928 | 102.299 → 109.650 | 1,850 → 1,655 |
+| wan-6ms | 15 | Bilingual addition | 29.233 / 29.088 | 30.451 / 30.270 | 29.160 → 30.360 | 1,837 → 1,646 |
+| wan-6ms | 15 | CSS | 74.035 / 74.519 | 74.713 / 74.666 | 74.277 → 74.690 | 6,706 → 5,936 |
+| wan-6ms-scale | 100 | Single file | 10.654 | 10.573 | 10.654 → 10.573 | 633 → 562 |
+| wan-6ms-scale | 1000 | Single file | 44.941 | 39.504 | 44.941 → 39.504 | 633 → 562 |
+| wan-20ms | 15 | CSS | 190.572 | 181.595 | 190.572 → 181.595 | 6,706 → 5,936 |
+
+The current-size shaped-network changes relative to the unchanged baseline and the optimized median after the fourth review fixes are shown below. Those previous optimized measurements remain in `build/issue-149-review-round4.gOYStm/optimized/`, the third-round measurements in `build/issue-149-review-round3.Gc80k1/optimized/`, the second-round measurements in `build/issue-149-review-round2.PwQoTK/optimized/`, and the first-round measurements in `build/issue-149-review-fixes.6HqDj6/optimized/`. A positive percentage is a reduction in elapsed time from the baseline.
+
+| Profile | Scenario | Previous optimized median (s) | Final optimized median (s) | Reduction vs baseline |
+| --- | --- | ---: | ---: | ---: |
+| wan-6ms | Repeat | 6.163 | 6.935 | -4.5% |
+| wan-6ms | Single file | 7.357 | 8.242 | -1.9% |
+| wan-6ms | Median bilingual update | 37.170 | 40.894 | -6.7% |
+| wan-6ms | Largest bilingual update | 100.391 | 109.650 | -7.2% |
+| wan-6ms | Addition | 27.944 | 30.360 | -4.1% |
+| wan-6ms | CSS | 69.122 | 74.690 | -0.6% |
+| wan-20ms | CSS | 172.466 | 181.595 | 4.7% |
+
+The current-size loopback removal median was 2.411 s before and 2.596 s after. The 100-material largest update took 19.152 s before and 19.772 s after. The 15-material loopback single-file median was 0.674 s before and 0.692 s after, with fewer remote calls. The current-size loopback CSS median changed from 2.401 s to 2.297 s and the 1,000-material largest bilingual update median changed from 37.009 s to 37.387 s. The individual-results table retains the direction and spread of the latest measurements, including all 1,000-material repeat timings and the current slower nominal 6 ms results. All six current-size nominal 6 ms medians exceeded the original baseline in the fifth round, whereas the fourth-round medians were lower. This is a material deviation in the observed latency result despite identical workload, verified transfer bytes and reduced SFTP call counts. The calibration below shows the different realized request latency and data transfer time during these runs. Because the fifth review changes validation outside the timed interval, the difference between the fourth and fifth optimized timings cannot be attributed to an additional deployment optimization. Local timings are sensitive to CPU, cache, fixture processing and overlapping HTTP work. The largest bilingual update remains dominated by transferred payload. The individual repetitions are retained to show variability; single-observation sensitivity cases do not estimate dispersion. These descriptive comparisons do not provide statistical confidence intervals or isolate every effect of the changes.
+
+For the nominal 6 ms no-change case, the phase medians were:
+
+| Phase | Before (s) | After (s) |
+| --- | ---: | ---: |
+| Preparation/backup | 1.311 | 1.315 |
+| Staging/publication | 2.685 | 2.927 |
+| Verification | 0.839 | 0.835 |
+| Finalization | 0.677 | 0.673 |
+
+The optimized samples' median summed per-phase subsystem wall intervals were 0.510 s for SSH setup, 5.850 s for SFTP and 0.079 s for public HTTP. Subsystem wall intervals count overlapping requests once within each phase; local processing and other work are also included in the broader phase totals. The baseline has phase totals and independently counted calls, without comparable per-operation durations. For the final repeat measurements, the largest SFTP operation contributions by median summed duration were:
+
+| SFTP operation | Calls per publication | Median summed duration (s) |
+| --- | ---: | ---: |
+| `lstat` | 214 | 2.500 |
+| `normalize` | 138 | 1.622 |
+| `read` | 26 | 0.737 |
+| `open` | 32 | 0.389 |
+| `close` | 32 | 0.379 |
+
+The repeat publication reduced `lstat` calls from 246 to 214 and `normalize` calls from 165 to 138; the other SFTP operation counts were identical. The nominal 6 ms repeat samples' maximum number of outstanding HTTP requests was 1 before and 4 after. The response checksums and transfer lengths remained identical, with the initial and final manifest checks still bracketing the other requests.
+
+#### Scaling and integrity evidence
+
+All corresponding samples matched the exact expected file delta, before/after fixture, release audit, manifest sizes, publication and recovery content/control payload bytes. Additional comparison of the independent HTTP response records found identical multisets of paths, statuses, body lengths, reported bytes, Content-Length values, SHA-256 checksums and exact-URL flags. Worker and host validation succeeded for every final sample. Every queue snapshot had zero drops, and every optimized per-subsystem timing interval was bounded by its measured phase or the separately reported other-script-work interval. The final validator independently recomputed operation statistics from individual intervals, matched each against the native SFTP, SSH or HTTP observation, checked the exclusive phase spans, SSH connection/session chronology and preparation/staging-before-HTTPS ordering, and verified the HTTP bracketing intervals.
+
+| Equivalent delta at 15, 100 and 1,000 materials | SFTP calls before → after | Non-control wire requests before → after | Content upload (B) | Content download (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Repeat | 522 → 463 | 440 → 381 | 0 | 16,275 |
+| Single file | 633 → 562 | 558 → 487 | 89 | 16,846 |
+| Median bilingual update | 1,850 → 1,655 | 2,959 → 2,764 | 1,321,423 | 9,265,340 |
+| Largest bilingual update | 1,850 → 1,655 | 7,057 → 6,862 | 5,954,805 | 41,699,014 |
+
+The same counts and content bytes hold at every size for these deltas. Control payloads may grow with the size of the release manifest, and their measured sizes at each given size match before and after.
+
+| Aggregate over 63 samples and recovery operations per matrix | Before | After |
+| --- | ---: | ---: |
+| Independently counted client SFTP calls | 117,829 | 104,925 |
+| SFTP `lstat` and `normalize` calls | 97,822 | 84,918 |
+| SFTP wire requests | 219,180 | 206,276 |
+| Verified read events | 5,082 | 5,082 |
+| Verified write events | 904 | 904 |
+| Public HTTP requests | 895 | 895 |
+| Required final live checksums | 607 | 607 |
+| Required final deleted-path absence checks | 24 | 24 |
+| Content uploaded (B) | 96,410,235 | 96,410,235 |
+| Content downloaded (B) | 649,710,009 | 649,710,009 |
+| Control uploaded (B) | 13,491,398 | 13,491,398 |
+| Control downloaded (B) | 134,563,379 | 134,563,379 |
+| Completed release audits | 63 | 63 |
+| Intentional interruptions followed by verified recovery | 3 | 3 |
+
+The aggregate reduction was 12,904 metadata calls, or 10.95% of the original client calls and 5.89% of the original wire requests. The final timing validator reconciled 129 operation steps and 3,321 per-operation timing groups, recomputing statistics from 106,078 individual recorded and matching native intervals across 576 phase spans. Counts and bytes provide direct evidence for the reduction in remote metadata work and preservation of the observed transfer and integrity workload. A separate check of the raw native intervals found successful SSH/session setup before every SFTP and HTTP call, preparation/staging before every public verification workload and completion of each canonical/stylesheet gate before any affected-path requests. Across 63 public verification steps, the independently counted maxima were 8 in event order, 8 in native intervals and 8 in instrumented GET intervals. The independent match of the instrumented GET intervals to their native observations confirmed both manifest brackets in all 63 public verification steps and the canonical/stylesheet gate in the 52 steps containing affected-path requests. The independent check is retained in `verify-final.log`.
+
+#### Network calibration
+
+The nominal 6 ms profile uses a 3 ms one-way configured delay with a 50 Mbit/s shared queue; the nominal 20 ms profile uses 10 ms and 20 Mbit/s. Observed RTTs include protocol handling and scheduling. The 1 MiB probes ran outside the timed scenarios. These are controlled network sensitivity cases; production network characteristics still require measurement.
+
+| Matrix | Profile | Median lstat RTT (ms) | Min–max RTT (ms) | 1 MiB upload (s) | 1 MiB download (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| baseline | loopback | 0.177 | 0.165–0.211 | 0.949 | 0.260 |
+| baseline | wan-6ms | 8.826 | 7.993–10.387 | 1.705 | 1.736 |
+| baseline | wan-6ms-scale | 9.940 | 8.795–10.259 | 1.724 | 1.759 |
+| baseline | wan-20ms | 26.432 | 23.706–28.964 | 3.039 | 4.157 |
+| optimized | loopback | 0.161 | 0.146–0.203 | 0.933 | 0.244 |
+| optimized | wan-6ms | 10.102 | 8.573–13.013 | 1.844 | 1.972 |
+| optimized | wan-6ms-scale | 10.083 | 8.858–12.469 | 1.793 | 1.952 |
+| optimized | wan-20ms | 28.215 | 23.963–31.992 | 3.216 | 4.391 |
+
+For the latest current-size nominal 6 ms replay, the measured median SFTP lstat RTT increased from 8.826 ms to 10.102 ms (14.5%). The 1 MiB upload probe changed from 1.705 s to 1.844 s and the download probe from 1.736 s to 1.972 s. Both runs used the same configured queue profile. Their different realized calibration limits attribution of the elapsed-time differences to the implementation. All measured outcomes are retained, including the slower current-size WAN cases; the operation-count and byte comparisons remain directly comparable.
+
+#### Provenance and local evidence
+
+The baseline raw JSON reports, launcher logs and lifecycle logs are retained under `build/issue-149-benchmark.Dr2K8d/`. The final optimized reports and the corresponding comparison and CI logs are retained under `build/issue-149-review-round5.iE6yqX/`. All eight reports have `complete: true`, `worker_complete: true`, `launcher_source_only_python: true`, `environment.source_only_python: true` and `runtime.code_snapshot_readonly: true`. Each raw file is identified here by its SHA-256 and independent host/worker run IDs.
+
+| Report path (relative to its evidence directory) | SHA-256 | Host run ID | Worker run ID |
+| --- | --- | --- | --- |
+| `baseline/loopback.json` | `47a7746987a6853e38b85840403066bc932e8f250e7b202fedccb96157b5de58` | `6509697afed1423c94527bd1cfd42c69` | `2989350c6252493f9b654969b2b2c376` |
+| `baseline/wan-6ms.json` | `b88b4cc11e5ce67565930bd7670ea9034a31a34a601cec55fd6efb0ed8e098dc` | `aed04196b58d4393a17cb8cbcf9d851f` | `b237397d8ac642b5a719b1ff95723c76` |
+| `baseline/wan-6ms-scale.json` | `1a26955e68ae3994ecca9626a169549a41b281353d69fc00b07d957000cc62f9` | `a87380b67d0e4380966f32ff988f09d1` | `e6bb925f4c5148b79b062aa35f8890ec` |
+| `baseline/wan-20ms.json` | `4617b24cf1fda7d5de326e5f6b7e08208199503753aeca804bc26bd84b14944e` | `04f1025025df4155acfac11599ec89e8` | `d585011b635043cf897ebfd49bcd98b2` |
+| `optimized/loopback.json` | `ac63c555ba59ca5c571e6d7e20905692d8a228de0e8c46f3095afb6ffab8424b` | `965e767f24c24997b8901bf96596733a` | `7e0811a9322840c6af375d2ec85672d1` |
+| `optimized/wan-6ms.json` | `65a2b8142cfc6060202c0a4248f4af62742d65b1aed85833ec0a55d3cd84cf1a` | `a5f6bb880578449ea6c1393b47bf1b47` | `182bbb33ad4242659741b573a269e598` |
+| `optimized/wan-6ms-scale.json` | `bda5af34f665d93fff376dabcb82df728989735c687146a25d4db393b58b5273` | `52b3932595084c4ca93796f8695df153` | `f5f23e7e7b54440586b1710d8e91b884` |
+| `optimized/wan-20ms.json` | `32b9b07d42cc57d19c2ccfcecb54287f12972075184a1945b6f83d0a10ee5db8` | `69355ed0e1bb4803893dc150985dcfea` | `63d2a2b3e5a346e1a08cfee69e838edf` |
+
+The executed Python source hashes were independently compared with the archived baseline and final optimized checkout.
+
+| Source file | Baseline SHA-256 | Final optimized SHA-256 |
+| --- | --- | --- |
+| `benchmark_deployment.py` | `e5c05fe21250e791903791386620cf6943e90baa115e7bb3fb87828c974bde8a` | `ffdc84375455ba018e26aecd86ea339090d28e60681c6060fec5526481d9c1a8` |
+| `deploy_site.py` | `74d735c3197824436b4c73969dd28004b16a7e2f962e092b0b0a759edda5c3de` | `d7de275ddd0ca71860bf7d19d42c88d0192a8ced5035fdf49ffc8acd6fc58e69` |
+| `github_api_transport.py` | Absent from baseline | `2a52e039d43e036c0d8903edcf535ab7eebc067570da5bf93cb4a10564c91d95` |
+| `production_integrity.py` | `5f9d29412265373023ddffb753bc8c02e77a4f04fc699b02fb11377101e7624d` | `605d1ca1a867cc05e87afdd281429c173bddedac7322566e596763f59a156954` |
+| `run_deployment_benchmark.py` | `d626de70f77bc214c4d1284626146caeb33baa367130ba613a03772e55879ba7` | `f1f5375688908243ea30cdbdb46a700c78e1e5ae73cd0a14e3f3870628cb8a76` |
+| `stylesheet.py` | `2c6c6f84aa38d50692bbbdeaaac47e9dccf44159709f2e97eb3906a3eea8a9d8` | `2c6c6f84aa38d50692bbbdeaaac47e9dccf44159709f2e97eb3906a3eea8a9d8` |
+
+### Final CI-equivalent correctness verification
+
+The full `just build check reproducibility` suite passed in the locked `linux/amd64` reference build image `ghcr.io/zhunkoff/world-illustrated-build-env@sha256:4232074a4a1c6cdd2b9373ed898981429e41d6e7072471c6a7dd10cf25b772a9`. The Docker image built from the final implementation contained the same reference image lock. All 236 unit tests passed (48.231 s), including two new regression tests from the fifth review round, four from the fourth, two from the third, seven from the second, eight from the first and eleven from the initial Issue #149 implementation. The site check passed for all 15 materials in both languages. The CI log contained neither a Python traceback nor the expected invalid-source-SHA exception text. The five reproducibility checks all passed:
+
+| Check | Files | Expected changes | Removed | Added |
+| --- | ---: | ---: | ---: | ---: |
+| Independent clean build | 128 | 0 | 0 | 0 |
+| CSS change | 128 | 33 | 1 | 1 |
+| Single material change | 128 | 8 | 0 | 0 |
+| Base path override | 128 | 33 | 0 | 0 |
+| Independent preview build | 128 | 0 | 0 | 0 |
+
+All 128 built site file digests matched the authenticated benchmark reference archive. The CI artifact-digest step gave `66d1362d8ec05c0b6cc9db74a048e49bf8b6a31da093c84d6b16d07453ad6438` in the reference image and on the host for the checkout base commit `eedf6d9ba8320af20d5ab092e36b6be1ea35e1fe`. The final prepared runtime CI cycle, including actual package/load and wrapper invocation, passed; all 126 offline runtime tests passed. Actionlint and `bash -n scripts/deployment-runtime.sh` passed on the final workflow and wrapper files. The logs are `ci-image-build.log`, `ci-check.log`, `ci-artifact-digest.log`, `runtime-ci-1.log` through `runtime-ci-4.log`, `runtime-ci-summary.json`, `regression.log`, `dns-probe.log`, `api-worker-overhead.log` and the raw evidence listed above. The implementation is uncommitted at the time of this report; GitHub CI on its eventual final commit and protected production job execution remain to be verified separately.
+
+### Remaining production evidence
+
+The previous active production job took 148 s. The before/after isolated measurements demonstrate fewer SFTP requests while the new CI runtime round trip demonstrates the verified prepared deployment runtime. The real GitHub API connection duration and reuse benefit, actual artifact transfer and native runner startup times, and real hosting SFTP and HTTPS service times remain to be measured together in an approved production publication. A real repeat publication and a single-output-file publication are required to assess the 120 s active-job target, with an independent full public integrity audit and inspection of operation, step and job timing records. No production publication was launched for Issue #149 during this implementation or review fixes.

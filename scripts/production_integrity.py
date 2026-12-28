@@ -1,17 +1,20 @@
 """Record verified production releases and audit the public site over HTTPS."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
+from functools import partial
 from http.client import HTTPException
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+from threading import Event, Lock
 import time
 import zipfile
 from urllib.error import HTTPError, URLError
@@ -21,8 +24,10 @@ from uuid import uuid4
 
 if __package__:
     from . import deploy_site as deploy
+    from .github_api_transport import API_TIMEOUT, GitHubDeadlineExceeded, GitHubWorker, api_operation
 else:
     import deploy_site as deploy
+    from github_api_transport import API_TIMEOUT, GitHubDeadlineExceeded, GitHubWorker, api_operation
 
 
 RECORD_ENVIRONMENT = "production-release"
@@ -39,24 +44,63 @@ BASELINE_COMMIT = "8496f493da021f8f3289eebb9c9769e4dcfd9913"
 BASELINE_DIGEST = "43741ea1c3e9c631b75eb245e663c33b0ee927305c3dc8e8386b713225fd4d4e"
 ACTIVE_STATUSES = ("queued", "requested", "waiting", "pending", "in_progress")
 PATH_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+PUBLIC_WORKERS = 8
 
 
 class Inconclusive(Exception):
     """The active release cannot be established throughout the audit."""
 
 
+class PublicCheckCancelled(Exception):
+    """Another public verification check has already failed."""
+
+
+class PublicCheckState:
+    """Serialize attempt admission and first-failure publication."""
+
+    def __init__(self):
+        self.cancelled = Event()
+        self.lock = Lock()
+        self.failure = None
+
+    def admit(self):
+        with self.lock:
+            if self.failure is not None:
+                raise PublicCheckCancelled()
+
+    def fail(self, error):
+        with self.lock:
+            if self.failure is None:
+                self.failure = error
+                self.cancelled.set()
+
+
 class GitHub:
-    def __init__(self, repo):
+    def __init__(self, repo, metrics=None):
         self.repo = repo
+        self.metrics = metrics
+        token = os.environ.get("GH_TOKEN") if os.environ.get("GITHUB_ACTIONS") == "true" and metrics is not None else None
+        self.worker = GitHubWorker(metrics, token, API_TIMEOUT) if token else None
+
+    def timing(self, operation):
+        return self.metrics.timing("github_api", operation) if self.metrics is not None else nullcontext()
+
+    def close(self):
+        if self.worker is not None:
+            self.worker.close()
 
     def api(self, path, body=None):
-        command = ["gh", "api", "--method", "GET" if body is None else "POST",
+        if self.worker is not None:
+            return self.worker.request(self.repo, path, body)
+        method = "GET" if body is None else "POST"
+        command = ["gh", "api", "--method", method,
                    "-H", "Cache-Control: no-cache", f"repos/{self.repo}/{path}"]
         if body is not None:
             command.extend(["--input", "-"])
-        result = subprocess.run(command, input=None if body is None else json.dumps(body),
-                                text=True, capture_output=True, check=True, timeout=60)
-        return json.loads(result.stdout)
+        with self.timing(api_operation(method, path)):
+            result = subprocess.run(command, input=None if body is None else json.dumps(body),
+                                    text=True, capture_output=True, check=True, timeout=API_TIMEOUT)
+            return json.loads(result.stdout)
 
     def latest_deployment(self, environment):
         deployments = self.api(f"deployments?environment={environment}&per_page=1")
@@ -103,8 +147,9 @@ class GitHub:
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_digest)):
             raise ValueError("Cannot authenticate legacy recovery plan: invalid original artifact identity")
         with tempfile.TemporaryFile() as archive:
-            subprocess.run(["gh", "api", f"repos/{self.repo}/actions/artifacts/{artifact['id']}/zip"],
-                           stdout=archive, stderr=subprocess.PIPE, check=True, timeout=300)
+            with self.timing("download_artifact"):
+                subprocess.run(["gh", "api", f"repos/{self.repo}/actions/artifacts/{artifact['id']}/zip"],
+                               stdout=archive, stderr=subprocess.PIPE, check=True, timeout=300)
             archive.seek(0)
             checksum = sha256()
             while chunk := archive.read(1024 * 1024):
@@ -407,6 +452,31 @@ def require_source_run(commit, run_id, attempt):
         raise ValueError("Recovery backup does not match the current deployment run")
 
 
+def verify_recovery_source(github, run_id, attempt):
+    deploy.validate_run(run_id, attempt)
+    run = github.api(f"actions/runs/{run_id}")
+    commit = run.get("head_sha")
+    if (type(run.get("id")) is not int or run["id"] != int(run_id)
+            or (run.get("head_repository") or {}).get("full_name") != github.repo
+            or run.get("head_branch") != "main" or run.get("path") != ".github/workflows/deploy.yml"
+            or run.get("event") not in {"workflow_dispatch", "push"}
+            or not isinstance(commit, str) or not deploy.SHA.fullmatch(commit)):
+        raise ValueError("Recovery source is not a production deployment run in this repository")
+    name = f"production-backup-{attempt}"
+    response = github.api(f"actions/runs/{run_id}/artifacts?name={name}")
+    if (type(response.get("total_count")) is not int or response["total_count"] != 1
+            or len(response.get("artifacts", [])) != 1):
+        raise ValueError("Recovery source must have exactly one saved backup artifact")
+    artifact = response["artifacts"][0]
+    identifier = artifact.get("id")
+    digest = artifact.get("digest")
+    if (artifact.get("name") != name or artifact.get("expired") is not False
+            or type(identifier) is not int or identifier <= 0
+            or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
+        raise ValueError("Invalid recovery backup artifact identity")
+    return commit, identifier
+
+
 def prepare_release(github, remote, site, backup, commit, artifact_digest, run_id, run_attempt):
     require_source_run(commit, run_id, run_attempt)
     with remote.metrics.phase("preparation_backup"), exclusive_release_operation(github, remote, "deploy") as production_id:
@@ -514,9 +584,9 @@ def verify_release_public(remote, backup, plan, state, *, completed=False):
     if retained:
         present = (set(retained) if state == "after" and not completed else
                    {path for path in retained if remote.read(path) is not None})
-        verify_target_public(backup, state, retained_present=present)
+        verify_target_public(backup, state, retained_present=present, metrics=remote.metrics)
     else:
-        verify_target_public(backup, state)
+        verify_target_public(backup, state, metrics=remote.metrics)
 
 
 @dataclass(frozen=True)
@@ -684,13 +754,24 @@ def checked_manifest(response, release):
     return manifest_files(response.body, release)
 
 
-def fetch_release(path, *, include_body=False, exact=False):
+def fetch_release(path, *, include_body=False, exact=False, metrics=None, state=None):
     # Preserve the deployment smoke check's retries on transient HTTP failures.
+    admit = state.admit if state is not None else None
     for delay in (1, 2, 4, None):
-        response = fetch_public(path, include_body=include_body, exact=exact)
+        # Admission is the start boundary for an in-flight attempt. It shares
+        # the failure lock, after timing setup and before any network work.
+        # Release the lock immediately so admitted requests stay concurrent.
+        with metrics.timing("https", "GET", admit=admit) if metrics is not None else nullcontext():
+            if metrics is None and admit is not None:
+                admit()
+            response = fetch_public(path, include_body=include_body, exact=exact)
         if delay is None or response.status not in {None, 408, 429, 500, 502, 503, 504}:
             return response
-        time.sleep(delay)
+        with metrics.timing("https", "retry_wait") if metrics is not None else nullcontext():
+            if state is None:
+                time.sleep(delay)
+            elif state.cancelled.wait(delay):
+                raise PublicCheckCancelled()
 
 
 def verify_stylesheet(path, checksum, fetch):
@@ -705,9 +786,57 @@ def verify_stylesheet(path, checksum, fetch):
     print(f"Verified stylesheet {url}: HTTP 200, text/css, SHA-256, Cache-Control: {response.cache_control}")
 
 
-def verify_target_public(backup, state, fetch=None, *, retained_present=None):
+def verify_checks(pool, checks, state=None):
+    # Keep only one worker group's worth of requests outstanding. On the first
+    # failure, interrupt retry waits, leave unscheduled paths untouched and
+    # drain only requests already in progress.
+    state = state if state is not None else PublicCheckState()
+
+    def perform(check):
+        if state.cancelled.is_set():
+            return
+        try:
+            problem = check()
+            if problem:
+                raise ValueError(problem)
+        except PublicCheckCancelled:
+            if not state.cancelled.is_set():
+                raise
+        except BaseException as error:
+            # Publish the original failure before waking sibling workers so
+            # cancellation cannot replace it with a secondary exception.
+            state.fail(error)
+
+    checks = iter(checks)
+
+    def submit_checks(count):
+        with state.lock:
+            if state.failure is not None:
+                raise state.failure
+            return {pool.submit(perform, check) for check in islice(checks, count)}
+
+    pending = submit_checks(PUBLIC_WORKERS)
+    try:
+        while pending:
+            completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                future.result()
+            pending.update(submit_checks(len(completed)))
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+def verify_target_public(backup, state, fetch=None, *, retained_present=None, metrics=None):
+    checks = PublicCheckState()
     if fetch is None:
-        fetch = fetch_release
+        fetch = partial(fetch_release, metrics=metrics, state=checks)
+    else:
+        original_fetch = fetch
+
+        def fetch(path, **kwargs):
+            checks.admit()
+            return original_fetch(path, **kwargs)
     plan, commit, checksum = target_release(backup, state)
     expected = plan[state]
     target = Release(0, 0, None, commit, checksum) if commit is not None else None
@@ -721,14 +850,11 @@ def verify_target_public(backup, state, fetch=None, *, retained_present=None):
             checked_manifest(response, target)
 
     verify_manifest()
-    # Always check the canonical root and both catalog pages when present,
-    # including catalogs whose content did not change in the release.
-    for path in ("index.html", "en/index.html", "ru/index.html"):
-        if expected.get(path) is not None:
-            route = path.removesuffix("index.html")
-            _, problem = check_file((route, expected[path]), fetch)
-            if problem:
-                raise ValueError(f"Canonical page /{problem}")
+    def check_canonical_page(path):
+        route = path.removesuffix("index.html")
+        _, problem = check_file((route, expected[path]), fetch)
+        if problem:
+            raise ValueError(f"Canonical page /{problem}")
 
     def check_path(path):
         if expected[path] is None:
@@ -756,13 +882,17 @@ def verify_target_public(backup, state, fetch=None, *, retained_present=None):
         return problem
 
     paths = deploy.affected_paths(plan) - {deploy.MANIFEST}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for problem in pool.map(check_path, sorted(paths)):
-            if problem:
-                raise ValueError(problem)
     stylesheet_path = deploy.plan_stylesheet(plan, state)
-    if stylesheet_path is not None and deploy.stylesheet.path_digest(stylesheet_path) is not None:
-        verify_stylesheet(stylesheet_path, expected[stylesheet_path], fetch)
+    # Check the canonical routes and active stylesheet concurrently first. A
+    # failed gate must not start a potentially very large affected-path audit.
+    # All successful checks still precede the final manifest response.
+    with ThreadPoolExecutor(max_workers=PUBLIC_WORKERS) as pool:
+        gate = [partial(check_canonical_page, path) for path in ("index.html", "en/index.html", "ru/index.html")
+                if expected.get(path) is not None]
+        if stylesheet_path is not None and deploy.stylesheet.path_digest(stylesheet_path) is not None:
+            gate.append(partial(verify_stylesheet, stylesheet_path, expected[stylesheet_path], fetch))
+        verify_checks(pool, gate, checks)
+        verify_checks(pool, (partial(check_path, path) for path in sorted(paths)), checks)
     verify_manifest()
 
 

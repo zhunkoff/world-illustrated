@@ -1,19 +1,23 @@
 """Stage and publish a validated site over SFTP, with a reversible backup."""
 
 import argparse
-from collections import Counter
-from contextlib import contextmanager
+from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 from hashlib import sha256
 import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import statistics
 import subprocess
+import sys
 import tempfile
+from threading import Lock
 import time
 from urllib.parse import urlencode
 import uuid
@@ -298,16 +302,74 @@ class DeploymentMetrics:
         self.transfers = Counter({f"{kind}_{direction}": 0 for kind in ("content", "control")
                                   for direction in ("uploaded", "downloaded")})
         self.classification = {}
+        self.phase_name = None
+        self.phase_intervals = []
+        self.timing_events = defaultdict(list)
+        self.timing_lock = Lock()
 
     @contextmanager
     def phase(self, name):
         started = time.monotonic()
         previous = sum(self.phases.values())
+        previous_phase = self.phase_name
+        self.phase_name = name
         try:
             yield
         finally:
             # Nested verification/finalization phases must not be counted twice.
-            self.phases[name] += time.monotonic() - started - (sum(self.phases.values()) - previous)
+            finished = time.monotonic()
+            self.phases[name] += finished - started - (sum(self.phases.values()) - previous)
+            self.phase_intervals.append((name, started, finished))
+            self.phase_name = previous_phase
+
+    @contextmanager
+    def timing(self, subsystem, operation, *, admit=None):
+        """Measure attempted operations without recording paths, URLs or credentials."""
+        phase = self.phase_name or "other"
+        # Admission can reject a cancelled request before it becomes an
+        # attempted operation. Decide after entering the timing context.
+        if admit is not None:
+            admit()
+        started = time.monotonic()
+        failed = True
+        try:
+            yield
+            failed = False
+        finally:
+            finished = time.monotonic()
+            self.record_timing(phase, subsystem, operation, started, finished, failed)
+
+    def record_timing(self, phase, subsystem, operation, started, finished, failed):
+        with self.timing_lock:
+            self.timing_events[phase, subsystem, operation].append((started, finished, failed))
+
+    @staticmethod
+    def elapsed(events):
+        """Length of the union of intervals, including concurrent requests once."""
+        total, end = 0.0, -math.inf
+        for started, finished, _ in sorted(events):
+            total += max(0.0, finished - max(started, end))
+            end = max(end, finished)
+        return total
+
+    def operation_timings(self):
+        phases = {}
+        subsystems = defaultdict(list)
+        with self.timing_lock:
+            events_by_operation = {key: events[:] for key, events in self.timing_events.items()}
+        for (phase, subsystem, operation), events in sorted(events_by_operation.items()):
+            group = phases.setdefault(phase, {}).setdefault(subsystem, {"operations": {}})
+            durations = sorted(end - start for start, end, _ in events)
+            group["operations"][operation] = {
+                "count": len(events), "exceptions": sum(failed for _, _, failed in events),
+                "sum_seconds": math.fsum(durations), "elapsed_seconds": self.elapsed(events),
+                "min_seconds": durations[0], "median_seconds": statistics.median(durations),
+                "p95_seconds": durations[math.ceil(0.95 * len(durations)) - 1], "max_seconds": durations[-1],
+            }
+            subsystems[phase, subsystem].extend(events)
+        for (phase, subsystem), events in subsystems.items():
+            phases[phase][subsystem]["elapsed_seconds"] = self.elapsed(events)
+        return phases
 
     def plan(self, plan, state="after"):
         self.classification = {name: len(paths) for name, paths in classified_release(plan).items()}
@@ -316,15 +378,18 @@ class DeploymentMetrics:
                 self.classification["removed"], self.classification["added"])
 
     def snapshot(self, command):
-        return {
+        result = {
             "command": command,
             "phase_seconds": dict(self.phases),
             "started_monotonic": self.started,
-            "active_seconds": time.monotonic() - self.started,
             "sftp_operations": dict(self.operations),
             "sftp_bytes": dict(self.transfers),
             "files": self.classification,
+            "operation_timings": self.operation_timings(),
         }
+        # Include the cost of collecting and aggregating the new timing evidence.
+        result["active_seconds"] = time.monotonic() - self.started
+        return result
 
     def start_recovery(self, metrics_file):
         metrics_file.write_bytes(json_bytes([self.snapshot("recovery_preparation")]))
@@ -338,7 +403,7 @@ class DeploymentMetrics:
             raise ValueError("Production metrics do not belong to this operation")
         return previous
 
-    def report(self, command, metrics_file=None, previous=None):
+    def report(self, command, metrics_file=None, previous=None, *, stream=None):
         current = self.snapshot(command)
         if previous is None:
             previous = self.previous_steps(command, metrics_file)
@@ -353,8 +418,12 @@ class DeploymentMetrics:
         script_seconds = sum(step["active_seconds"] for step in steps)
         elapsed = current["started_monotonic"] + current["active_seconds"] - steps[0]["started_monotonic"]
         handoff = max(0, elapsed - script_seconds)
+        recovery_preparation = 0.0
         if command == "restore":
             phases["preparation_backup"] += handoff
+            recovery_preparation = handoff + sum(step["active_seconds"] for step in previous)
+        elif command == "recovery_preparation":
+            recovery_preparation = elapsed
         summary = {
             "commands": [step["command"] for step in steps],
             "files": self.classification or steps[0]["files"],
@@ -362,12 +431,13 @@ class DeploymentMetrics:
             "total_active_seconds": round(elapsed, 3),
             "script_seconds": round(script_seconds, 3),
             "artifact_handoff_seconds": round(handoff if command == "publish" else 0, 3),
-            "recovery_preparation_seconds": round(handoff if command == "restore" else 0, 3),
+            "recovery_preparation_seconds": round(recovery_preparation, 3),
             "sftp_operations": dict(operations),
             "sftp_operation_count": sum(operations.values()),
             "sftp_bytes": dict(transfers),
+            "operation_timings_by_command": {step["command"]: step.get("operation_timings", {}) for step in steps},
         }
-        print(f"Production operation summary: {json.dumps(summary, sort_keys=True)}", flush=True)
+        print(f"Production operation summary: {json.dumps(summary, sort_keys=True)}", file=stream, flush=True)
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
                 output.write(f"\n### Production {command}\n\n```json\n{json.dumps(summary, indent=2)}\n```\n")
@@ -389,15 +459,16 @@ class RemoteSite:
 
     def call(self, operation, method, *args, **kwargs):
         self.metrics.operations[operation] += 1
-        return method(*args, **kwargs)
+        with self.metrics.timing("sftp", operation):
+            return method(*args, **kwargs)
 
     @contextmanager
     def open(self, path, mode):
-        with self.call("open", self.sftp.open, str(path), mode) as handle:
-            try:
-                yield handle
-            finally:
-                self.metrics.operations["close"] += 1
+        manager = self.call("open", self.sftp.open, str(path), mode)
+        with ExitStack() as stack:
+            handle = manager.__enter__()
+            stack.push(lambda *exc: self.call("close", manager.__exit__, *exc))
+            yield handle
 
     def transfer(self, path, direction, size):
         relative = path.relative_to(self.root)
@@ -417,7 +488,9 @@ class RemoteSite:
     def require_directory(self, path):
         # REALPATH follows every ancestor; reject any substituted parent as well
         # as a symlink at the final component. Repeat before each operation.
-        attrs = self.attrs(path)
+        self.validate_directory(path, self.attrs(path))
+
+    def validate_directory(self, path, attrs):
         if (attrs is None or not stat.S_ISDIR(attrs.st_mode)
                 or self.call("normalize", self.sftp.normalize, str(path)) != str(path)):
             raise ValueError(f"Expected a real SFTP directory: {path}")
@@ -446,15 +519,21 @@ class RemoteSite:
         parent = self.root
         for part in PurePosixPath(path).parts:
             parent /= part
-            if self.attrs(parent) is None:
+            attrs = self.attrs(parent)
+            if attrs is None:
                 if not create:
                     return None
                 self.mkdir(parent, mode=0o755)
-            self.require_directory(parent)
+            else:
+                self.validate_directory(parent, attrs)
         return parent
 
+    @staticmethod
+    def relative_file(path):
+        return PurePosixPath(path if path in {PENDING, OPERATION_LOCK, CSS_RETENTION} else managed_path(path))
+
     def destination(self, path, create=False):
-        relative = PurePosixPath(path if path in {PENDING, OPERATION_LOCK, CSS_RETENTION} else managed_path(path))
+        relative = self.relative_file(path)
         parent = self.directory(str(relative.parent), create)
         return None if parent is None else parent / relative.name
 
@@ -479,6 +558,11 @@ class RemoteSite:
         return data
 
     def read(self, path):
+        relative = self.relative_file(path)
+        # read_file validates the immediate parent before stat/open and after
+        # reading. At the root, there are no additional components to traverse.
+        if relative.parent == PurePosixPath("."):
+            return self.read_file(self.root / relative)
         destination = self.destination(path)
         return None if destination is None else self.read_file(destination)
 
@@ -496,7 +580,8 @@ class RemoteSite:
             raise ValueError(f"Missing staged source: {source}")
         self.regular_file(destination)
         self.require_parent(source)
-        self.require_parent(destination)
+        if source.parent != destination.parent:
+            self.require_parent(destination)
         if overwrite:
             self.call("posix_rename", self.sftp.posix_rename, str(source), str(destination))
         else:
@@ -808,26 +893,30 @@ def cleanup_stylesheets(remote, manifest_checksum, *, now=None, remove_empty_ass
 
 
 @contextmanager
-def sftp_connection():
+def sftp_connection(metrics):
     import paramiko
 
     key = paramiko.Ed25519Key.from_private_key(io.StringIO(os.environ["SFTP_PRIVATE_KEY"]))
     with paramiko.SSHClient() as client:
         client.load_host_keys(str(KNOWN_HOSTS))
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        client.connect(HOST, port=22, username=os.environ["SFTP_USERNAME"], pkey=key,
-                       allow_agent=False, look_for_keys=False, timeout=30,
-                       banner_timeout=30, auth_timeout=30)
+        with metrics.timing("ssh", "connect"):
+            client.connect(HOST, port=22, username=os.environ["SFTP_USERNAME"], pkey=key,
+                           allow_agent=False, look_for_keys=False, timeout=30,
+                           banner_timeout=30, auth_timeout=30)
         client.get_transport().set_keepalive(15)
-        with client.open_sftp() as sftp:
+        with metrics.timing("ssh", "open_sftp"):
+            session = client.open_sftp()
+        with session as sftp:
             sftp.get_channel().settimeout(60)
             yield sftp
 
 
 @contextmanager
 def connect(metrics=None):
-    with sftp_connection() as sftp:
-        yield RemoteSite(sftp, metrics, reconnect=sftp_connection)
+    metrics = metrics if metrics is not None else DeploymentMetrics()
+    with sftp_connection(metrics) as sftp:
+        yield RemoteSite(sftp, metrics, reconnect=lambda: sftp_connection(metrics))
 
 
 def validate_run(run_id, run_attempt):
@@ -1084,6 +1173,12 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start-recovery-metrics")
     start.add_argument("--metrics-file", type=Path, required=True)
+    source = commands.add_parser("verify-recovery-source")
+    source.add_argument("--run-id", required=True)
+    source.add_argument("--run-attempt", required=True)
+    source.add_argument("--metrics-file", type=Path, required=True)
+    source.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"),
+                        required=not os.environ.get("GITHUB_REPOSITORY"))
     for name in ("artifact-digest", "prepare", "publish", "restore", "finish", "verify-backup", "smoke"):
         command = commands.add_parser(name)
         if name in ("prepare", "publish", "restore", "finish", "verify-backup"):
@@ -1125,8 +1220,22 @@ def main():
         from . import production_integrity as integrity
     else:
         import production_integrity as integrity
-    github = integrity.GitHub(args.repo)
     metrics = DeploymentMetrics()
+    github = integrity.GitHub(args.repo, metrics=metrics)
+    if args.command == "verify-recovery-source":
+        try:
+            with metrics.phase("preparation_backup"):
+                commit, artifact_id = integrity.verify_recovery_source(github, args.run_id, args.run_attempt)
+        finally:
+            try:
+                github.close()
+            finally:
+                # The workflow may fail before restore starts. Preserve this
+                # step's timings immediately while reserving stdout for the
+                # validated GitHub Actions output fields.
+                metrics.report("recovery_preparation", args.metrics_file, [], stream=sys.stderr)
+        print(f"commit={commit}\nartifact_id={artifact_id}")
+        return
     previous_metrics = metrics.previous_steps(args.command, args.metrics_file)
     try:
         with connect(metrics) as remote:
@@ -1141,7 +1250,10 @@ def main():
             else:
                 integrity.resume_release(github, remote, args.backup, args.state, args.record_id)
     finally:
-        metrics.report(args.command, args.metrics_file, previous_metrics)
+        try:
+            github.close()
+        finally:
+            metrics.report(args.command, args.metrics_file, previous_metrics)
 
 
 if __name__ == "__main__":

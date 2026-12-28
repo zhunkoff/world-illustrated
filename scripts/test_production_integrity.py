@@ -1,17 +1,29 @@
 """Cover integrity checks, release records and concurrent publication."""
 
 from dataclasses import replace
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from email.message import Message
 from hashlib import sha256
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import json
 import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+from threading import Thread, Event
+import time
 from urllib.error import HTTPError
 import zipfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from scripts import deploy_site as deploy, stylesheet
 from scripts import production_integrity as integrity
+from scripts import github_api_transport as transport
 
 
 class IntegrityTests(unittest.TestCase):
@@ -54,17 +66,378 @@ class IntegrityTests(unittest.TestCase):
 
     def test_release_http_checks_retry_transient_failures(self):
         ok = integrity.Response(200, deploy.digest(b"file"), 4)
+        metrics = deploy.DeploymentMetrics()
         with (patch.object(integrity, "fetch_public", side_effect=[integrity.Response(503),
                                                                    integrity.Response(None), ok]) as fetch,
               patch.object(integrity.time, "sleep") as sleep):
-            self.assertEqual(integrity.fetch_release("assets/site.css"), ok)
+            self.assertEqual(integrity.fetch_release("assets/site.css", metrics=metrics), ok)
             self.assertEqual(fetch.call_count, 3)
             self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
+        timings = metrics.operation_timings()["other"]["https"]["operations"]
+        self.assertEqual(timings["GET"]["count"], 3)
+        self.assertEqual(timings["retry_wait"]["count"], 2)
         with (patch.object(integrity, "fetch_public", return_value=integrity.Response(404)) as fetch,
               patch.object(integrity.time, "sleep") as sleep):
             self.assertEqual(integrity.fetch_release("removed").status, 404)
             fetch.assert_called_once()
             sleep.assert_not_called()
+
+    def test_production_api_reuses_connection_and_retries_only_get(self):
+        metrics = deploy.DeploymentMetrics()
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"id": 42}'
+        factory = Mock()
+        connection = factory.return_value
+        connection.getresponse.return_value = response
+        connection.request.side_effect = [OSError("stale connection"), None, None, OSError("uncertain delivery")]
+        client = transport.GitHubHTTP(metrics, "test-secret", factory)
+        self.assertEqual(client.request("owner/repo", "deployments", None), {"id": 42})
+        self.assertEqual(client.request("owner/repo", "deployments", {"ref": "main"}), {"id": 42})
+        with self.assertRaisesRegex(OSError, "uncertain delivery"):
+            client.request("owner/repo", "deployments", {"ref": "main"})
+        factory.assert_called_once_with(metrics)
+        self.assertEqual(connection.request.call_count, 4)
+        self.assertEqual([call.args[0] for call in connection.request.call_args_list], ["GET", "GET", "POST", "POST"])
+        self.assertEqual(connection.request.call_args_list[2].kwargs["headers"]["Cache-Control"], "no-cache")
+        self.assertEqual(connection.request.call_args_list[2].kwargs["headers"]["Authorization"], "Bearer test-secret")
+        self.assertEqual(connection.close.call_count, 2)
+        timings = metrics.operation_timings()["other"]["github_api"]["operations"]
+        self.assertEqual((timings["GET deployments"]["count"], timings["GET deployments"]["exceptions"]), (2, 1))
+        self.assertEqual((timings["POST deployments"]["count"], timings["POST deployments"]["exceptions"]), (2, 1))
+        self.assertNotIn("test-secret", str(metrics.operation_timings()))
+
+    def test_production_api_rejects_redirect_without_replaying_mutation(self):
+        factory = Mock()
+        response = MagicMock(status=302)
+        response.__enter__.return_value = response
+        response.read.return_value = b"redirect"
+        factory.return_value.getresponse.return_value = response
+        client = transport.GitHubHTTP(deploy.DeploymentMetrics(), "test-secret", factory)
+        with self.assertRaisesRegex(ValueError, "HTTP 302"):
+            client.request("owner/repo", "deployments", {"ref": "main"})
+        factory.return_value.request.assert_called_once()
+
+    @contextmanager
+    def worker_process(self, program, *arguments):
+        # Use the actual supervised child and socket protocol. Only its network
+        # endpoint/connection factory is replaced inside the child for testing.
+        original = subprocess.Popen
+
+        def spawn(command, **kwargs):
+            self.assertNotIn("test-secret", " ".join(command))
+            self.assertNotIn("SFTP_PRIVATE_KEY", kwargs["env"])
+            fd = command[-1]
+            return original([sys.executable, "-B", "-c", program, fd, *map(str, arguments)], **kwargs)
+
+        with patch.object(transport.subprocess, "Popen", side_effect=spawn):
+            yield
+
+    @contextmanager
+    def loopback_worker(self, port):
+        program = """
+import socket, sys
+from http.client import HTTPConnection
+from scripts import github_api_transport as transport
+class Connection(HTTPConnection):
+    def __init__(self, metrics):
+        super().__init__('127.0.0.1', int(sys.argv[2]), timeout=5)
+        self.metrics = metrics
+    def connect(self):
+        with self.metrics.timing('github_api', 'connect'):
+            super().connect()
+transport.serve_worker(socket.socket(fileno=int(sys.argv[1])), Connection)
+"""
+        with self.worker_process(program, port):
+            yield
+
+    def test_api_transport_keeps_connection_after_complete_response(self):
+        peers = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                peers.append(self.client_address)
+                body = b'{"id": 42}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                metrics = deploy.DeploymentMetrics()
+                with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GH_TOKEN": "test-secret", "SFTP_PRIVATE_KEY": "unused"}, clear=True), \
+                        self.loopback_worker(server.server_port):
+                    github = integrity.GitHub("owner/repo", metrics=metrics)
+                    try:
+                        self.assertEqual(github.api("deployments"), {"id": 42})
+                        process = github.worker.process
+                        self.assertEqual(github.api("deployments/42/statuses"), {"id": 42})
+                        self.assertIs(github.worker.process, process)
+                    finally:
+                        github.close()
+                self.assertEqual(len(peers), 2)
+                self.assertEqual(peers[0], peers[1])
+                timings = metrics.operation_timings()["other"]["github_api"]["operations"]
+                self.assertEqual(timings["connect"]["count"], 1)
+                self.assertEqual(timings["call"]["count"], 2)
+                self.assertEqual(process.poll(), 0)
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_api_connection_setup_is_timed_separately(self):
+        metrics = deploy.DeploymentMetrics()
+        connection = transport.GitHubConnection(metrics)
+        with patch.object(transport.HTTPSConnection, "connect") as connect:
+            connection.connect()
+            connect.assert_called_once()
+        timings = metrics.operation_timings()["other"]["github_api"]["operations"]
+        self.assertEqual(timings["connect"]["count"], 1)
+
+    def test_api_deadline_stops_slow_response_without_replaying_post(self):
+        attempts = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                attempts.append("GET")
+                self.respond()
+
+            def do_POST(self):
+                attempts.append("POST")
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.respond()
+
+            def respond(self):
+                body = b'{"id": 42}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    for byte in body:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(0.25)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for body in (None, {"ref": "main"}):
+                    metrics = deploy.DeploymentMetrics()
+                    with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GH_TOKEN": "test-secret"}, clear=True), \
+                            patch.object(integrity, "API_TIMEOUT", 1.0), self.loopback_worker(server.server_port):
+                        github = integrity.GitHub("owner/repo", metrics=metrics)
+                        started = time.monotonic()
+                        try:
+                            with self.assertRaisesRegex(transport.GitHubDeadlineExceeded, "deadline"):
+                                github.api("deployments", body)
+                            self.assertIsNone(github.worker.process)
+                            self.assertLess(time.monotonic() - started, 1.8)
+                        finally:
+                            github.close()
+                    method = "GET" if body is None else "POST"
+                    timing = metrics.operation_timings()["other"]["github_api"]["operations"][f"{method} deployments"]
+                    self.assertEqual((timing["count"], timing["exceptions"]), (1, 1))
+                self.assertEqual(attempts, ["GET", "POST"])
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_api_retry_shares_original_deadline(self):
+        program = """
+import socket, sys, time
+from scripts import github_api_transport as transport
+class Connection:
+    def __init__(self, metrics):
+        self.attempts = 0
+    def request(self, *args, **kwargs):
+        self.attempts += 1
+        time.sleep(0.35 if self.attempts == 1 else 2)
+        raise OSError('stale connection')
+    def close(self):
+        pass
+transport.serve_worker(socket.socket(fileno=int(sys.argv[1])), Connection)
+"""
+        metrics = deploy.DeploymentMetrics()
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GH_TOKEN": "test-secret"}, clear=True), \
+                patch.object(integrity, "API_TIMEOUT", 1.0), self.worker_process(program):
+            github = integrity.GitHub("owner/repo", metrics=metrics)
+            with self.assertRaises(transport.GitHubDeadlineExceeded):
+                github.api("deployments")
+            self.assertIsNone(github.worker.process)
+        timing = metrics.operation_timings()["other"]["github_api"]["operations"]["GET deployments"]
+        self.assertEqual((timing["count"], timing["exceptions"]), (2, 2))
+
+    def test_api_deadline_kills_worker_blocked_in_dns_before_a_late_post(self):
+        program = """
+import socket, sys, time
+from pathlib import Path
+from scripts import github_api_transport as transport
+def blocked_dns(*args, **kwargs):
+    time.sleep(3)
+    Path(sys.argv[2]).write_text('resolution returned')
+    raise OSError('DNS failed')
+socket.getaddrinfo = blocked_dns
+transport.serve_worker(socket.socket(fileno=int(sys.argv[1])))
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "late-dns"
+            metrics = deploy.DeploymentMetrics()
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GH_TOKEN": "test-secret"}, clear=True), \
+                    patch.object(integrity, "API_TIMEOUT", 1.0), self.worker_process(program, marker):
+                github = integrity.GitHub("owner/repo", metrics=metrics)
+                started = time.monotonic()
+                with self.assertRaises(transport.GitHubDeadlineExceeded):
+                    github.api("deployments", {"ref": "main"})
+                self.assertLess(time.monotonic() - started, 1.8)
+                self.assertIsNone(github.worker.process)
+            self.assertFalse(marker.exists())
+            timed = metrics.operation_timings()["other"]["github_api"]["operations"]
+            self.assertEqual((timed["connect"]["count"], timed["connect"]["exceptions"]), (1, 1))
+            self.assertEqual((timed["POST deployments"]["count"], timed["POST deployments"]["exceptions"]), (1, 1))
+
+    def test_api_deadline_also_bounds_partial_worker_messages(self):
+        program = """
+import socket, sys, time
+from scripts.github_api_transport import Channel
+sock = socket.socket(fileno=int(sys.argv[1]))
+Channel(sock).receive()
+sock.sendall(b'{"kind":"result","value":')
+time.sleep(3)
+"""
+        metrics = deploy.DeploymentMetrics()
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GH_TOKEN": "test-secret"}, clear=True), \
+                patch.object(integrity, "API_TIMEOUT", 1.0), self.worker_process(program):
+            github = integrity.GitHub("owner/repo", metrics=metrics)
+            started = time.monotonic()
+            with self.assertRaises(transport.GitHubDeadlineExceeded):
+                github.api("deployments")
+            self.assertLess(time.monotonic() - started, 1.8)
+            self.assertIsNone(github.worker.process)
+
+    def test_worker_channel_rejects_oversized_metadata_frame(self):
+        left, right = socket.socketpair()
+        with left, right, patch.object(transport, "MAX_JSON_FRAME", 32):
+            channel = transport.Channel(left)
+            with self.assertRaisesRegex(ValueError, "metadata size limit"):
+                channel.send({"value": "a" * 64})
+            right.sendall(b"a" * 64)
+            with self.assertRaisesRegex(ValueError, "metadata size limit"):
+                channel.receive()
+
+    def recovery_source(self):
+        run = {"id": 42, "head_sha": self.commit, "head_repository": {"full_name": self.github.repo},
+               "head_branch": "main", "path": ".github/workflows/deploy.yml", "event": "workflow_dispatch"}
+        artifact = {"id": 54, "name": "production-backup-2", "expired": False, "digest": "sha256:" + "b" * 64}
+        return run, artifact
+
+    def test_recovery_source_requires_exact_run_and_artifact_identity(self):
+        run, artifact = self.recovery_source()
+        self.github.api.side_effect = [run, {"total_count": 1, "artifacts": [artifact]}]
+        self.assertEqual(integrity.verify_recovery_source(self.github, "42", "2"), (self.commit, 54))
+        self.assertEqual([call.args[0] for call in self.github.api.call_args_list],
+                         ["actions/runs/42", "actions/runs/42/artifacts?name=production-backup-2"])
+        for invalid_run in ({**run, "id": 43}, {**run, "id": 42.0}, {**run, "head_branch": "other"}, {**run, "path": "other.yml"},
+                            {**run, "head_repository": {"full_name": "other/repo"}}, {**run, "event": "pull_request"}):
+            self.github.api.side_effect = [invalid_run]
+            with self.assertRaisesRegex(ValueError, "production deployment run"):
+                integrity.verify_recovery_source(self.github, "42", "2")
+        for invalid_artifact in ({**artifact, "expired": True}, {**artifact, "name": "production-backup-1"},
+                                 {**artifact, "digest": "invalid"}, {**artifact, "digest": 123}, {**artifact, "id": True}):
+            self.github.api.side_effect = [run, {"total_count": 1, "artifacts": [invalid_artifact]}]
+            with self.assertRaisesRegex(ValueError, "artifact identity"):
+                integrity.verify_recovery_source(self.github, "42", "2")
+        for count, artifacts in ((2, [artifact, artifact]), (True, [artifact])):
+            self.github.api.side_effect = [run, {"total_count": count, "artifacts": artifacts}]
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                integrity.verify_recovery_source(self.github, "42", "2")
+
+    def test_recovery_source_metrics_are_preserved_in_restore_summary(self):
+        run, artifact = self.recovery_source()
+        with tempfile.TemporaryDirectory() as temporary:
+            metrics_file = Path(temporary) / "metrics.json"
+            arguments = ["deploy_site.py", "verify-recovery-source", "--run-id", "42", "--run-attempt", "2",
+                         "--repo", self.github.repo, "--metrics-file", str(metrics_file)]
+            responses = [Mock(stdout=json.dumps(run)), Mock(stdout=json.dumps({"total_count": 1, "artifacts": [artifact]}))]
+            output = io.StringIO()
+            diagnostic = io.StringIO()
+            summary_path = Path(temporary) / "summary.md"
+            with patch.object(sys, "argv", arguments), patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_path)}, clear=True), \
+                    patch.object(integrity.subprocess, "run", side_effect=responses), redirect_stdout(output), redirect_stderr(diagnostic):
+                deploy.main()
+            self.assertEqual(output.getvalue(), f"commit={self.commit}\nartifact_id=54\n")
+            self.assertIn("Production operation summary:", diagnostic.getvalue())
+            self.assertIn("GET run_artifacts", summary_path.read_text())
+            step, = json.loads(metrics_file.read_text())
+            timed = step["operation_timings"]["preparation_backup"]["github_api"]["operations"]
+            self.assertEqual({name: stats["count"] for name, stats in timed.items()}, {"GET run": 1, "GET run_artifacts": 1})
+            output = io.StringIO()
+            with patch.dict(os.environ, {}, clear=True), redirect_stdout(output):
+                deploy.DeploymentMetrics().report("restore", metrics_file)
+            summary = json.loads(output.getvalue().split("Production operation summary: ")[1])
+            self.assertEqual(summary["operation_timings_by_command"]["recovery_preparation"], step["operation_timings"])
+
+    def test_failed_protected_recovery_source_preserves_attempts_and_clean_stdout(self):
+        run, _ = self.recovery_source()
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                requests.append(self.path)
+                if self.path.endswith("/actions/runs/42"):
+                    data = json.dumps(run).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                metrics_file = Path(temporary) / "metrics.json"
+                summary_path = Path(temporary) / "summary.md"
+                arguments = ["deploy_site.py", "verify-recovery-source", "--run-id", "42", "--run-attempt", "2",
+                             "--repo", self.github.repo, "--metrics-file", str(metrics_file)]
+                output, diagnostic = io.StringIO(), io.StringIO()
+                environment = {"GITHUB_ACTIONS": "true", "GH_TOKEN": "test-secret", "GITHUB_STEP_SUMMARY": str(summary_path)}
+                with patch.object(sys, "argv", arguments), patch.dict(os.environ, environment, clear=True), \
+                        self.loopback_worker(server.server_port), redirect_stdout(output), redirect_stderr(diagnostic):
+                    with self.assertRaisesRegex(OSError, "transport failed"):
+                        deploy.main()
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(len(requests), 3)
+                step, = json.loads(metrics_file.read_text())
+                timed = step["operation_timings"]["preparation_backup"]["github_api"]["operations"]
+                self.assertEqual((timed["GET run"]["count"], timed["GET run"]["exceptions"]), (1, 0))
+                self.assertEqual((timed["GET run_artifacts"]["count"], timed["GET run_artifacts"]["exceptions"]), (2, 2))
+                self.assertIn("GET run_artifacts", diagnostic.getvalue())
+                self.assertIn("GET run_artifacts", summary_path.read_text())
+                self.assertNotIn("test-secret", diagnostic.getvalue() + summary_path.read_text())
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_stylesheet_verification_checks_exact_url_type_and_bytes(self):
         version = sha256(b"stylesheet").hexdigest()

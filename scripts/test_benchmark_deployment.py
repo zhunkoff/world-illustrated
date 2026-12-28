@@ -11,6 +11,7 @@ import py_compile
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote
@@ -317,48 +318,245 @@ class BenchmarkTests(unittest.TestCase):
             run.assert_not_called()
         self.assertFalse(json.loads(args.output.read_bytes())["complete"])
 
-    def host_report(self):
+    def test_worker_hashes_the_same_complete_source_inventory_as_launcher(self):
+        build_image = (launcher.REPOSITORY / "build-env/image.lock").read_text().strip()
+        with patch.dict(sys.modules, {"paramiko": SimpleNamespace(__version__="test")}), \
+                patch.dict(os.environ, {"BENCHMARK_BUILD_ENV_IMAGE": build_image}), \
+                patch.object(benchmark, "source_only_python", return_value=True), \
+                patch.object(benchmark.subprocess, "run", return_value=SimpleNamespace(stdout="", stderr="OpenSSH test")):
+            environment = benchmark.environment()
+        self.assertIn("github_api_transport.py", environment["code_sha256"])
+        self.assertEqual(environment["code_sha256"], launcher.code_identity())
+
+    def host_report(self, scenario="repeat"):
         args = benchmark.parse_args(["--artifact", "site.zip", "--artifact-metadata", "artifact.json",
                                      "--run-metadata", "run.json", "--commit", self.commit, "--output", "results.json",
-                                     "--profile", "wan-6ms", "--sizes", "15", "--scenarios", "repeat", "--repeats", "1"])
+                                     "--profile", "wan-6ms", "--sizes", "15", "--scenarios", scenario, "--repeats", "1"])
         queue = self.netem_queue()
         profile = {**self.netem_profile(queue), "qdisc_after": [queue]}
         identity = launcher.code_identity()
         recipe = benchmark.checksum(launcher.REPOSITORY / "scripts/benchmark.Dockerfile")
         image = (launcher.REPOSITORY / "build-env/image.lock").read_text().strip()
         marker = b"verified transaction marker"
+        updates = {}
+        if scenario == "single-file":
+            updates = {"robots.txt": b"updated robots"}
+        elif scenario == "guide-add":
+            updates = {path: f"updated {path}".encode() for path in sorted(benchmark.CATALOG_DELTA | benchmark.guide_files(benchmark.ADDED_GUIDE))}
+        after = {**self.inventory, **{path: deploy.digest(data) for path, data in updates.items()}}
+        manifest = deploy.release_manifest(after, self.commit)
+        groups = deploy.classify_paths(self.inventory, after)
+        delta = {name: groups[name] for name in ("added", "changed", "removed")}
         prepared = self.upload_step("prepare", self.lock_uploads())
-        published = self.upload_step("publish", self.lock_uploads() + self.release_uploads(self.manifest, marker))
+        published = self.upload_step("publish", self.lock_uploads() + self.release_uploads(manifest, marker, updates.values()))
+        for step in (prepared, published):
+            step["files"] = {name: len(paths) for name, paths in groups.items()}
         self.add_downloads(prepared, prepared["observed_uploads"])
-        self.add_downloads(published, published["observed_uploads"], final=[(deploy.MANIFEST, self.manifest, "control"),
-                           (self.css, (self.site / self.css).read_bytes(), "content")])
+        self.add_downloads(published, published["observed_uploads"], final=[(deploy.MANIFEST, manifest, "control"),
+                           (self.css, (self.site / self.css).read_bytes(), "content"),
+                           *((path, data, "content") for path, data in updates.items())])
         benchmark.verify_uploads(prepared, self.inventory, self.inventory)
-        benchmark.verify_uploads(published, self.inventory, self.inventory, manifest=self.manifest, marker=marker)
-        benchmark.verify_downloads(prepared, self.inventory, self.inventory, [self.manifest])
-        benchmark.verify_downloads(published, self.inventory, self.inventory, [self.manifest], marker=marker)
+        benchmark.verify_uploads(published, self.inventory, after, manifest=manifest, marker=marker)
+        benchmark.verify_downloads(prepared, self.inventory, after, [self.manifest])
+        benchmark.verify_downloads(published, self.inventory, after, [self.manifest, manifest], marker=marker)
+        published["phase_seconds"]["verification"] = 0.1
         publication = benchmark.combine([prepared, published])
         publication["script_seconds"] = publication["active_seconds"]
         publication["active_seconds"] += 0.1
-        sample = {"materials": 15, "scenario": "repeat", "repeat": 1, "verified": True,
-                  "network_qdisc_before": [queue], "network_qdisc_after": [queue], "expected_content_uploaded": 0,
-                  "steps": [prepared, published], "expected_delta": {"added": [], "changed": [], "removed": []},
-                  "manifest_before_sha256": deploy.digest(self.manifest), "manifest_after_sha256": deploy.digest(self.manifest),
+        sample = {"materials": 15, "scenario": scenario, "repeat": 1, "verified": True,
+                  "network_qdisc_before": [queue], "network_qdisc_after": [queue], "expected_content_uploaded": sum(map(len, updates.values())),
+                  "steps": [prepared, published], "expected_delta": delta,
+                  "manifest_before_sha256": deploy.digest(self.manifest), "manifest_after_sha256": deploy.digest(manifest),
                   "transaction_marker_sha256": deploy.digest(marker), "active_stylesheets": [self.css],
-                  "affected_checksums": benchmark.affected_checksums(self.inventory, self.inventory),
-                  "canonical_checksums": benchmark.canonical_checksums(self.inventory, self.inventory),
-                  "public_files_before": len(self.inventory), "public_files_after": len(self.inventory),
+                  "affected_checksums": benchmark.affected_checksums(self.inventory, after),
+                  "canonical_checksums": benchmark.canonical_checksums(self.inventory, after),
+                  "public_files_before": len(self.inventory), "public_files_after": len(after),
                   "local_artifact_handoff": {"seconds": 0.1}, "publication": publication,
-                  "verified_release": {"checked_public_files": len(self.inventory), "retained_stylesheets": [],
-                                       "manifest_sha256": deploy.digest(self.manifest)}}
+                  "verified_release": {"checked_public_files": len(after), "retained_stylesheets": [],
+                                       "manifest_sha256": deploy.digest(manifest)}}
         expected_http = benchmark.expected_http_checks(sample["affected_checksums"], sample["canonical_checksums"],
                                                        "after", sample["manifest_after_sha256"], "publish", False)
         self.add_http(published, expected_http)
+        for step in (prepared, published):
+            step["operation_timings"] = self.timing_evidence(step)
         report = {**benchmark.initial_report(args), "worker_complete": True, "source_commit": self.commit,
                   "launcher_sha256": identity["run_deployment_benchmark.py"],
                   "environment": {"code_sha256": identity, "dockerfile_sha256": recipe, "build_image": image, "source_only_python": True},
-                  "expected_matrix": [[15, "repeat", 1]], "samples": [sample], "network_profile": profile,
+                  "expected_matrix": [[15, scenario, 1]], "samples": [sample], "network_profile": profile,
                   "scalability": benchmark.verify_scalability([sample])}
         return report, args, identity, recipe, image
+
+    def timing_evidence(self, step):
+        def group(counts):
+            return {"elapsed_seconds": 0.002 * sum(counts.values()), "operations": {
+                name: {"count": count, "exceptions": 0, "min_seconds": 0.002, "median_seconds": 0.002,
+                       "p95_seconds": 0.002, "max_seconds": 0.002, "sum_seconds": 0.002 * count,
+                       "elapsed_seconds": 0.002 * count}
+                for name, count in counts.items()}}
+        step["observed_client_operations_by_phase"] = {"preparation_backup": dict(step["sftp_operations"])}
+        step["observed_client_seconds_by_phase"] = {"preparation_backup": {
+            name: count * 0.001 for name, count in step["sftp_operations"].items()}}
+        step["observed_ssh_seconds"] = {"connect": 0.001, "open_sftp": 0.001}
+        evidence = {"other": {"ssh": group({"connect": 1, "open_sftp": 1})},
+                    "preparation_backup": {"sftp": group(step["sftp_operations"])}}
+        step["phase_intervals"] = [["preparation_backup", 0.05, 0.25]]
+        ssh_events = {"connect": [[0.005, 0.007, False]], "open_sftp": [[0.009, 0.011, False]]}
+        step["observed_ssh_intervals"] = {name: [[start + 0.0005, end - 0.0005, failed] for start, end, failed in events]
+                                          for name, events in ssh_events.items()}
+        sftp_events = {}
+        start = 0.06
+        for name, count in step["sftp_operations"].items():
+            sftp_events[name] = [[start + index * 0.003, start + index * 0.003 + 0.002, False] for index in range(count)]
+            start += count * 0.003
+        step["observed_client_intervals_by_phase"] = {"preparation_backup": {
+            name: [[start + 0.0005, end - 0.0005, failed] for start, end, failed in events] for name, events in sftp_events.items()}}
+        step["operation_intervals"] = {"other": {"ssh": ssh_events}, "preparation_backup": {"sftp": sftp_events}}
+        if step["http_responses"]:
+            evidence["verification"] = {"https": group({"GET": len(step["http_responses"])})}
+            step["phase_intervals"].append(["verification", 0.25, 0.35])
+            step["operation_intervals"]["verification"] = {"https": {"GET": [
+                # The synthetic serial requests share exact boundary values.
+                [response["observed_started_seconds"], 0.25 + (index + 1) * 0.002, False]
+                for index, response in enumerate(step["http_responses"])]}}
+        return evidence
+
+    def test_host_rejects_missing_or_inconsistent_operation_timings(self):
+        report, args, identity, recipe, image = self.host_report()
+        for field in ("operation_timings", "sftp", "https"):
+            with self.subTest(field=field):
+                wrong = copy.deepcopy(report)
+                step = wrong["samples"][0]["steps"][1]
+                if field == "operation_timings":
+                    del step[field]
+                else:
+                    phase = "preparation_backup" if field == "sftp" else "verification"
+                    operation = next(iter(step["operation_timings"][phase][field]["operations"].values()))
+                    operation["count"] += 1
+                with self.assertRaisesRegex(ValueError, "timing evidence|Timed SFTP|Timed HTTP"):
+                    launcher.verify_result(wrong, args, identity, recipe, image)
+
+    def test_host_rejects_impossible_duration_or_phase_attribution(self):
+        report, args, identity, recipe, image = self.host_report()
+        launcher.verify_result(report, args, identity, recipe, image)
+        for defect in ("zero", "phase", "sum", "independent", "http", "sftp_phase"):
+            with self.subTest(defect=defect):
+                wrong = copy.deepcopy(report)
+                step = wrong["samples"][0]["steps"][1]
+                timings = step["operation_timings"]
+                if defect == "zero":
+                    for groups in timings.values():
+                        for group in groups.values():
+                            group["elapsed_seconds"] = 0
+                            for stats in group["operations"].values():
+                                for key in stats:
+                                    if key.endswith("_seconds"):
+                                        stats[key] = 0
+                elif defect == "phase":
+                    timings["verification"]["ssh"] = timings.pop("other")["ssh"]
+                elif defect == "sum":
+                    timings["other"]["ssh"]["operations"]["connect"]["sum_seconds"] = 1_000_000
+                elif defect == "independent":
+                    step["observed_ssh_seconds"]["connect"] = 0.01
+                elif defect == "http":
+                    step["http_responses"][0]["observed_completed_seconds"] += 0.05
+                else:
+                    timings["verification"]["sftp"] = timings.pop("preparation_backup")["sftp"]
+                with self.assertRaisesRegex(ValueError, "timing phase|timing subsystem|duration|HTTP elapsed time|HTTP manifest checks must bracket"):
+                    launcher.verify_result(wrong, args, identity, recipe, image)
+
+    def test_host_rejects_forged_statistics_and_operation_chronology(self):
+        report, args, identity, recipe, image = self.host_report()
+        launcher.verify_result(report, args, identity, recipe, image)
+        for defect in ("distribution", "exception", "http_before_ssh", "serial_overlap", "phase_window"):
+            with self.subTest(defect=defect):
+                wrong = copy.deepcopy(report)
+                step = wrong["samples"][0]["steps"][1]
+                if defect == "distribution":
+                    stats = step["operation_timings"]["preparation_backup"]["sftp"]["operations"]["write"]
+                    self.assertGreaterEqual(stats["count"], 4)
+                    # Ordered quantiles and min/max sum bounds alone allow
+                    # these impossible median and p95 values.
+                    stats.update(min_seconds=0.001, median_seconds=0.003, p95_seconds=0.003, max_seconds=0.003)
+                elif defect == "exception":
+                    step["operation_timings"]["other"]["ssh"]["operations"]["connect"]["exceptions"] = 1
+                elif defect == "http_before_ssh":
+                    shift = step["http_responses"][0]["observed_started_seconds"] - 0.0001
+                    for response in step["http_responses"]:
+                        response["observed_started_seconds"] -= shift
+                        response["observed_completed_seconds"] -= shift
+                elif defect == "serial_overlap":
+                    # Move the SFTP evidence into a real phase but overlap
+                    # the SSH setup: each isolated subsystem still fits.
+                    for key in ("operation_timings", "operation_intervals"):
+                        step[key]["other"]["sftp"] = step[key].pop("preparation_backup")["sftp"]
+                    for key in ("observed_client_operations_by_phase", "observed_client_seconds_by_phase", "observed_client_intervals_by_phase"):
+                        step[key]["other"] = step[key].pop("preparation_backup")
+                    for group in (step["operation_intervals"]["other"]["sftp"], step["observed_client_intervals_by_phase"]["other"]):
+                        for events in group.values():
+                            for event in events:
+                                event[0] -= 0.055
+                                event[1] -= 0.055
+                else:
+                    step["phase_intervals"][0][2] -= 0.025
+                with self.assertRaisesRegex(ValueError, "statistics differ|observed response|subsystem intervals overlap|phase intervals differ|outside its measured phase"):
+                    launcher.verify_result(wrong, args, identity, recipe, image)
+
+    def test_host_rejects_consistently_reordered_subsystems(self):
+        report, args, identity, recipe, image = self.host_report()
+        launcher.verify_result(report, args, identity, recipe, image)
+
+        def shift(events, seconds):
+            for event in events:
+                event[0] += seconds
+                event[1] += seconds
+
+        def shift_ssh(step, name, seconds):
+            shift(step["operation_intervals"]["other"]["ssh"][name], seconds)
+            shift(step["observed_ssh_intervals"][name], seconds)
+
+        def shift_phase(step, name, seconds):
+            span, = (span for span in step["phase_intervals"] if span[0] == name)
+            span[1] += seconds
+            span[2] += seconds
+            for events in step["operation_intervals"][name].values():
+                for intervals in events.values():
+                    shift(intervals, seconds)
+            for intervals in step["observed_client_intervals_by_phase"].get(name, {}).values():
+                shift(intervals, seconds)
+            if name == "verification":
+                for response in step["http_responses"]:
+                    response["observed_started_seconds"] += seconds
+                    response["observed_completed_seconds"] += seconds
+
+        for defect, message in (("session_before_connect", "SSH connection must succeed before"),
+                                ("failed_ssh", "SSH connection must succeed before"),
+                                ("ssh_after_all", "SFTP session must be open before"),
+                                ("http_before_ssh", "SFTP session must be open before"),
+                                ("http_before_staging", "SFTP operations must precede public HTTPS")):
+            with self.subTest(defect=defect):
+                wrong = copy.deepcopy(report)
+                step = wrong["samples"][0]["steps"][1]
+                if defect == "session_before_connect":
+                    shift_ssh(step, "connect", 0.012)
+                elif defect == "failed_ssh":
+                    step["operation_intervals"]["other"]["ssh"]["connect"][0][2] = True
+                    step["observed_ssh_intervals"]["connect"][0][2] = True
+                    step["operation_timings"]["other"]["ssh"]["operations"]["connect"]["exceptions"] = 1
+                elif defect == "ssh_after_all":
+                    # Preserve every duration, statistic and phase window.
+                    # Move both views of the connection after SFTP and HTTP.
+                    shift_ssh(step, "connect", 0.4)
+                    shift_ssh(step, "open_sftp", 0.4)
+                elif defect == "http_before_ssh":
+                    shift_phase(step, "verification", -0.245)
+                    shift_ssh(step, "connect", 0.105)
+                    shift_ssh(step, "open_sftp", 0.105)
+                    shift_phase(step, "preparation_backup", 0.1)
+                else:
+                    shift_phase(step, "verification", -0.22)
+                    shift_phase(step, "preparation_backup", 0.10)
+                with self.assertRaisesRegex(ValueError, message):
+                    launcher.verify_result(wrong, args, identity, recipe, image)
 
     def test_host_rechecks_requested_profile_and_each_sample_queue(self):
         report, args, identity, recipe, image = self.host_report()
@@ -455,14 +653,17 @@ class BenchmarkTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Final release audit summary differs"):
                     launcher.verify_result(wrong, args, identity, recipe, image)
 
-    def ordered_http_checks(self, expected):
+    def ordered_http_checks(self, expected, *, active_css=None):
         checks = list(expected.elements())
         manifests = [check for check in checks if check[0] == deploy.MANIFEST]
-        return [manifests[0], *(check for check in checks if check[0] != deploy.MANIFEST), manifests[1]]
+        active_css = active_css if active_css is not None else self.css
+        gate = [check for check in checks if (check[0] in ("", "en/", "ru/") and not check[1]) or check[:2] == (active_css, True)]
+        affected = [check for check in checks if check not in manifests and check not in gate]
+        return [manifests[0], *gate, *affected, manifests[1]]
 
-    def add_http(self, step, expected):
+    def add_http(self, step, expected, *, active_css=None):
         responses = []
-        for serial, (path, exact, body, status, digest, content_type) in enumerate(self.ordered_http_checks(expected)):
+        for serial, (path, exact, body, status, digest, content_type) in enumerate(self.ordered_http_checks(expected, active_css=active_css)):
             target = f"/{quote(path, safe='/')}"
             if not exact:
                 target += f"?integrity={serial:032x}"
@@ -470,6 +671,8 @@ class BenchmarkTests(unittest.TestCase):
             responses.append({"path": path, "target": target, "exact": exact, "body_included": body,
                               "status": status, "sha256": digest, "bytes": size, "reported_bytes": size,
                               "content_length": size if status == 200 else 333, "started": serial * 3 + 1, "completed": serial * 3 + 3,
+                              "observed_started_seconds": 0.25 + serial * 0.002,
+                              "observed_completed_seconds": 0.251 + serial * 0.002,
                               "content_type": content_type, "verification_pass": step["verification_pass"] - 1})
         step["http_responses"] = responses
         step["http_requests"] = [{"method": "GET", "target": event["target"], "status": event["status"],
@@ -518,48 +721,48 @@ class BenchmarkTests(unittest.TestCase):
             with metrics.phase("verification"):
                 pass
             step = {"verification_pass": metrics.verification_pass, **http.take()}
-        benchmark.verify_http_evidence(step, expected)
+        benchmark.verify_http_evidence(step, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         wrong["http_requests"].pop()
         with self.assertRaisesRegex(ValueError, "Actual HTTP server requests differ"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         response = next(event for event in wrong["http_responses"] if event["path"] == deploy.MANIFEST)
         wrong["http_responses"].remove(response)
         wrong["http_requests"] = [event for event in wrong["http_requests"] if event["target"] != response["target"]]
         with self.assertRaisesRegex(ValueError, "HTTP response evidence differs"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         wrong["http_responses"][0]["sha256"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "HTTP response evidence differs"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         response = next(event for event in wrong["http_responses"] if event["path"] == deploy.MANIFEST)
         response["body_included"] = False
         with self.assertRaisesRegex(ValueError, "HTTP response evidence differs"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         response = next(event for event in wrong["http_responses"] if event["exact"])
         response["content_type"] = "text/html"
         with self.assertRaisesRegex(ValueError, "HTTP response evidence differs"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         wrong["http_responses"][0]["verification_pass"] = 1
         with self.assertRaisesRegex(ValueError, "outside public verification pass"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         response = next(event for event in wrong["http_responses"] if event["exact"])
         response["exact"] = False
         with self.assertRaisesRegex(ValueError, "Invalid observed HTTP request target"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         wrong["http_responses"][0]["bytes"] = 0
         with self.assertRaisesRegex(ValueError, "Actual HTTP response length differs"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
         wrong = copy.deepcopy(step)
         wrong["http_requests"][0]["content_length"] += 1
         with self.assertRaisesRegex(ValueError, "Actual HTTP response length differs"):
-            benchmark.verify_http_evidence(wrong, expected)
+            benchmark.verify_http_evidence(wrong, expected, active_css=self.css)
 
     def test_manifest_http_checks_must_bracket_other_requests_and_responses(self):
         report, args, identity, recipe, image = self.host_report()
@@ -583,6 +786,197 @@ class BenchmarkTests(unittest.TestCase):
             requests[event["target"]]["started"] = serial * 3 + 2
         with self.assertRaisesRegex(ValueError, "HTTP manifest checks must bracket"):
             launcher.verify_result(wrong, args, identity, recipe, image)
+
+    def test_host_rejects_affected_http_checks_before_the_gate(self):
+        report, args, identity, recipe, image = self.host_report("single-file")
+        launcher.verify_result(report, args, identity, recipe, image)
+        for gate_path in ("en/", self.css):
+            for evidence in ("sequence", "interval", "both"):
+                with self.subTest(gate_path=gate_path, evidence=evidence):
+                    wrong = copy.deepcopy(report)
+                    step = wrong["samples"][0]["steps"][1]
+                    gate = next(event for event in step["http_responses"] if event["path"] == gate_path and
+                                (gate_path != self.css or event["exact"]))
+                    affected = next(event for event in step["http_responses"] if event["path"] == "robots.txt")
+                    if evidence in ("sequence", "both"):
+                        for key in ("started", "completed"):
+                            gate[key], affected[key] = affected[key], gate[key]
+                        requests = {event["target"]: event for event in step["http_requests"]}
+                        first, second = requests[gate["target"]], requests[affected["target"]]
+                        first["started"], second["started"] = second["started"], first["started"]
+                    if evidence in ("interval", "both"):
+                        # The set of native intervals, their matching recorded
+                        # intervals, and all aggregate statistics stay identical.
+                        for key in ("observed_started_seconds", "observed_completed_seconds"):
+                            gate[key], affected[key] = affected[key], gate[key]
+                    with self.assertRaisesRegex(ValueError, "canonical-page and exact active stylesheet checks must complete before"):
+                        launcher.verify_result(wrong, args, identity, recipe, image)
+
+    def test_http_gate_distinguishes_active_and_retained_stylesheets(self):
+        new_css = stylesheet.versioned_path(deploy.digest(b"new css"))
+        after = {path: digest for path, digest in self.inventory.items() if path != self.css}
+        after.update({new_css: stylesheet.path_digest(new_css), "en/index.html": deploy.digest(b"changed catalog")})
+        affected = benchmark.affected_checksums(self.inventory, after)
+        canonical = benchmark.canonical_checksums(self.inventory, after)
+        for state, command, active, retained in (("after", "publish", new_css, self.css),
+                                                 ("before", "restore", self.css, new_css)):
+            with self.subTest(state=state):
+                manifest = deploy.release_manifest(after if state == "after" else self.inventory, self.commit)
+                checks = benchmark.expected_http_checks(affected, canonical, state, deploy.digest(manifest), command, False)
+                step = {"verification_pass": 2}
+                self.add_http(step, checks, active_css=active)
+                benchmark.verify_http_evidence(step, checks, active_css=active)
+                for path, exact in ((retained, True), ("en/index.html", False), (active, False)):
+                    with self.subTest(affected_path=path, exact=exact):
+                        wrong = copy.deepcopy(step)
+                        gate = next(event for event in wrong["http_responses"] if event["path"] == active and event["exact"])
+                        later = next(event for event in wrong["http_responses"] if event["path"] == path and event["exact"] == exact)
+                        for key in ("started", "completed", "observed_started_seconds", "observed_completed_seconds"):
+                            gate[key], later[key] = later[key], gate[key]
+                        requests = {event["target"]: event for event in wrong["http_requests"]}
+                        first, second = requests[gate["target"]], requests[later["target"]]
+                        first["started"], second["started"] = second["started"], first["started"]
+                        with self.assertRaisesRegex(ValueError, "canonical-page and exact active stylesheet checks must complete before"):
+                            benchmark.verify_http_evidence(wrong, checks, active_css=active)
+
+    def test_host_enforces_http_concurrency_in_all_timing_evidence(self):
+        report, args, identity, recipe, image = self.host_report("guide-add")
+        launcher.verify_result(report, args, identity, recipe, image)
+
+        def simultaneous(step, count, evidence):
+            responses = step["http_responses"]
+            affected = [event for event in responses if event["path"] not in (deploy.MANIFEST, "", "en/", "ru/") and not event["exact"]]
+            self.assertGreaterEqual(len(affected), count)
+            selected = affected[:count]
+            start = selected[0]["observed_started_seconds"]
+            hypothetical = {event["target"]: (event["observed_started_seconds"], event["observed_completed_seconds"]) for event in responses}
+            for event in selected:
+                duration = event["observed_completed_seconds"] - event["observed_started_seconds"]
+                hypothetical[event["target"]] = (start, start + duration)
+            if evidence in ("sequence", "both"):
+                marks = []
+                requests = {event["target"]: event for event in step["http_requests"]}
+                for event in responses:
+                    first, last = hypothetical[event["target"]]
+                    marks.extend(((first, event, "started"), ((first + last) / 2, requests[event["target"]], "started"),
+                                  (last, event, "completed")))
+                for index, (_, event, key) in enumerate(sorted(marks, key=lambda mark: mark[0]), 1):
+                    event[key] = index
+            intervals = step["operation_intervals"]["verification"]["https"]["GET"]
+            if evidence in ("observed", "both"):
+                for event, interval in zip(responses, intervals, strict=True):
+                    first, last = hypothetical[event["target"]]
+                    shift = first - event["observed_started_seconds"]
+                    interval[0] += shift
+                    interval[1] += shift
+                    event["observed_started_seconds"], event["observed_completed_seconds"] = first, last
+            elif evidence == "instrumented":
+                last = intervals[responses.index(selected[-1])][1]
+                for event in selected:
+                    intervals[responses.index(event)][:2] = [start, last]
+            metrics = deploy.DeploymentMetrics()
+            for first, last, failed in intervals:
+                metrics.record_timing("verification", "https", "GET", first, last, failed)
+            step["operation_timings"]["verification"]["https"] = metrics.operation_timings()["verification"]["https"]
+
+        valid = copy.deepcopy(report)
+        simultaneous(valid["samples"][0]["steps"][1], integrity.PUBLIC_WORKERS, "both")
+        launcher.verify_result(valid, args, identity, recipe, image)
+        for evidence, message in (("sequence", "HTTP event order"), ("observed", "Observed HTTP intervals"),
+                                  ("instrumented", "Instrumented HTTP intervals"), ("both", "HTTP event order")):
+            with self.subTest(evidence=evidence):
+                wrong = copy.deepcopy(report)
+                simultaneous(wrong["samples"][0]["steps"][1], integrity.PUBLIC_WORKERS + 1, evidence)
+                with self.assertRaisesRegex(ValueError, f"{message} exceeds the limit of {integrity.PUBLIC_WORKERS} concurrent HTTP requests"):
+                    launcher.verify_result(wrong, args, identity, recipe, image)
+
+    def test_host_rejects_instrumented_http_intervals_crossing_stage_boundaries(self):
+        report, args, identity, recipe, image = self.host_report("single-file")
+        launcher.verify_result(report, args, identity, recipe, image)
+        for defect, message in (("gate_starts_during_first_manifest", "HTTP manifest checks must bracket"),
+                                ("first_manifest_ends_during_gate", "HTTP manifest checks must bracket"),
+                                ("affected_starts_during_gate", "canonical-page and exact active stylesheet checks must complete before"),
+                                ("gate_ends_during_affected", "canonical-page and exact active stylesheet checks must complete before"),
+                                ("last_manifest_starts_during_affected", "HTTP manifest checks must bracket"),
+                                ("affected_ends_during_last_manifest", "HTTP manifest checks must bracket")):
+            with self.subTest(defect=defect):
+                wrong = copy.deepcopy(report)
+                step = wrong["samples"][0]["steps"][1]
+                responses = step["http_responses"]
+                intervals = step["operation_intervals"]["verification"]["https"]["GET"]
+                first, last = intervals[0], intervals[-1]
+                gate = next(interval for response, interval in zip(responses, intervals, strict=True)
+                            if response["path"] == self.css and response["exact"])
+                affected = next(interval for response, interval in zip(responses, intervals, strict=True) if response["path"] == "robots.txt")
+                if defect == "gate_starts_during_first_manifest":
+                    gate[0] = (first[0] + first[1]) / 2
+                elif defect == "first_manifest_ends_during_gate":
+                    first[1] = (gate[0] + gate[1]) / 2
+                elif defect == "affected_starts_during_gate":
+                    affected[0] = (gate[0] + gate[1]) / 2
+                elif defect == "gate_ends_during_affected":
+                    gate[1] = (affected[0] + affected[1]) / 2
+                elif defect == "last_manifest_starts_during_affected":
+                    last[0] = (affected[0] + affected[1]) / 2
+                else:
+                    affected[1] = (last[0] + last[1]) / 2
+                # Only change the instrumented intervals and recompute their
+                # statistics. Event order, native intervals, phase windows,
+                # response identities and the eight-worker cap stay valid.
+                metrics = deploy.DeploymentMetrics()
+                for start, end, failed in intervals:
+                    metrics.record_timing("verification", "https", "GET", start, end, failed)
+                step["operation_timings"]["verification"]["https"] = metrics.operation_timings()["verification"]["https"]
+                with self.assertRaisesRegex(ValueError, f"Instrumented HTTP intervals: {message}"):
+                    launcher.verify_result(wrong, args, identity, recipe, image)
+
+    def test_instrumented_http_stages_match_active_and_retained_css_on_publish_and_restore(self):
+        new_css = stylesheet.versioned_path(deploy.digest(b"new css"))
+        after = {path: digest for path, digest in self.inventory.items() if path != self.css}
+        after.update({new_css: stylesheet.path_digest(new_css), "en/index.html": deploy.digest(b"changed catalog")})
+        affected = benchmark.affected_checksums(self.inventory, after)
+        canonical = benchmark.canonical_checksums(self.inventory, after)
+        for state, command, active, retained in (("after", "publish", new_css, self.css),
+                                                 ("before", "restore", self.css, new_css)):
+            with self.subTest(state=state):
+                manifest = deploy.release_manifest(after if state == "after" else self.inventory, self.commit)
+                checks = benchmark.expected_http_checks(affected, canonical, state, deploy.digest(manifest), command, False)
+                step = self.upload_step(command, self.lock_uploads())
+                step["phase_seconds"]["verification"] = 0.1
+                self.add_http(step, checks, active_css=active)
+                step["operation_timings"] = self.timing_evidence(step)
+                benchmark.verify_http_evidence(step, checks, active_css=active)
+                benchmark.verify_operation_timings(step, active_css=active)
+
+                # The evidence list need not be in chronological start order.
+                # Matching is confined to the corresponding stage.
+                shuffled = copy.deepcopy(step)
+                shuffled["operation_intervals"]["verification"]["https"]["GET"].reverse()
+                benchmark.verify_operation_timings(shuffled, active_css=active)
+
+                intervals = step["operation_intervals"]["verification"]["https"]["GET"]
+                gate, retired = (next(interval for response, interval in zip(step["http_responses"], intervals, strict=True)
+                                     if response["path"] == path and response["exact"]) for path in (active, retained))
+                retired[0] = (gate[0] + gate[1]) / 2
+                metrics = deploy.DeploymentMetrics()
+                for start, end, failed in intervals:
+                    metrics.record_timing("verification", "https", "GET", start, end, failed)
+                step["operation_timings"]["verification"]["https"] = metrics.operation_timings()["verification"]["https"]
+                with self.assertRaisesRegex(ValueError, "Instrumented HTTP intervals: canonical-page and exact active stylesheet checks must complete before"):
+                    benchmark.verify_operation_timings(step, active_css=active)
+
+    def test_host_rejects_event_sequence_contradicting_disjoint_http_intervals(self):
+        report, args, identity, recipe, image = self.host_report()
+        launcher.verify_result(report, args, identity, recipe, image)
+        step = report["samples"][0]["steps"][1]
+        first, second = (next(event for event in step["http_responses"] if event["path"] == path) for path in ("en/", "ru/"))
+        for key in ("started", "completed"):
+            first[key], second[key] = second[key], first[key]
+        requests = {event["target"]: event for event in step["http_requests"]}
+        one, two = requests[first["target"]], requests[second["target"]]
+        one["started"], two["started"] = two["started"], one["started"]
+        with self.assertRaisesRegex(ValueError, "HTTP event order contradicts observed timing intervals"):
+            launcher.verify_result(report, args, identity, recipe, image)
 
     def test_http_actual_bytes_are_independent_of_reported_response_size(self):
         root, _ = self.seed()
@@ -608,7 +1002,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertGreater(sum(event["bytes"] for event in step["http_responses"]), 0)
         self.assertEqual(sum(event["reported_bytes"] for event in step["http_responses"]), 0)
         with self.assertRaisesRegex(ValueError, "Reported HTTP response body bytes differ"):
-            benchmark.verify_http_evidence(step, expected)
+            benchmark.verify_http_evidence(step, expected, active_css=self.css)
 
     def test_host_rejects_disagreement_in_http_body_byte_evidence(self):
         report, args, identity, recipe, image = self.host_report()
@@ -642,7 +1036,7 @@ class BenchmarkTests(unittest.TestCase):
             step = {"verification_pass": metrics.verification_pass, **http.take()}
         event = next(event for event in step["http_responses"] if event["path"] == "robots.txt")
         self.assertEqual((event["status"], event["bytes"], event["reported_bytes"], event["content_length"]), (200, 0, 0, 0))
-        benchmark.verify_http_evidence(step, expected)
+        benchmark.verify_http_evidence(step, expected, active_css=self.css)
 
     def test_http_request_outside_measured_operation_is_rejected(self):
         root, _ = self.seed()
@@ -834,7 +1228,7 @@ class BenchmarkTests(unittest.TestCase):
                 raise FileNotFoundError(path)
 
         client = Client()
-        observer = benchmark.ClientOperations()
+        observer = benchmark.ClientOperations(benchmark.ObservedMetrics())
         observer.instrument(client, ("listdir", "listdir_attr", "lstat"))
         self.assertEqual(client.listdir("site"), ["site"])
         self.assertEqual(client.listdir_attr("site"), ["site"])
@@ -842,6 +1236,10 @@ class BenchmarkTests(unittest.TestCase):
             client.lstat("missing")
         self.assertFalse(observer.active)
         self.assertEqual(observer.counts, {"listdir": 1, "listdir_attr": 1, "lstat": 1})
+        self.assertEqual(observer.counts_by_phase["other"], observer.counts)
+        self.assertTrue(all(value > 0 for value in observer.seconds_by_phase["other"].values()))
+        self.assertEqual(len(observer.intervals_by_phase["other"]["lstat"]), 1)
+        self.assertTrue(observer.intervals_by_phase["other"]["lstat"][0][2])
 
     def test_publication_and_recovery_aggregates_are_reconciled(self):
         prepared = self.upload_step("prepare", self.lock_uploads())
