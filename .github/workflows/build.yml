@@ -15,6 +15,10 @@ permissions:
   contents: read
 
 jobs:
+  deployment_runtime:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    uses: ./.github/workflows/deployment-runtime.yml
+
   build:
     runs-on: ubuntu-latest
     outputs:

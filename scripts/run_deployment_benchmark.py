@@ -16,7 +16,8 @@ import tempfile
 from uuid import uuid4
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-CODE_FILES = ("benchmark_deployment.py", "deploy_site.py", "production_integrity.py", "stylesheet.py", "run_deployment_benchmark.py")
+CODE_FILES = ("benchmark_deployment.py", "deploy_site.py", "production_integrity.py", "github_api_transport.py",
+              "stylesheet.py", "run_deployment_benchmark.py")
 SNAPSHOT_FILES = tuple(f"scripts/{name}" for name in (*CODE_FILES, "benchmark.Dockerfile")) + (
     "build-env/image.lock",)
 
@@ -34,7 +35,9 @@ def require(condition, message):
 
 
 def write_report(path, report):
-    write_atomic(path, (json.dumps(report, sort_keys=True, indent=2) + "\n").encode())
+    # Individual timing intervals are machine-readable evidence. Compact
+    # encoding reduces repeated host/worker report writes during measurements.
+    write_atomic(path, (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode())
 
 
 def write_atomic(path, data):
@@ -341,6 +344,8 @@ def verify_result(report, args, identity, dockerfile_hash, build_image):
         benchmark.verify_publication_evidence(sample)
     require(report.get("scalability") == benchmark.verify_scalability(report["samples"]),
             "Worker scalability summary differs from measured samples")
+    for sample in report["samples"]:
+        benchmark.verify_sample_operation_timings(sample)
 
 
 def launch(args, report, log_path):

@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from threading import Barrier, Event, Lock, local
 import unittest
 from unittest.mock import Mock, patch
 
@@ -957,6 +958,203 @@ class DeploymentTests(unittest.TestCase):
                          preparation["sftp_bytes"]["content_downloaded"] + self.remote.metrics.transfers["content_downloaded"])
         self.assertEqual(summary["sftp_operation_count"], sum(summary["sftp_operations"].values()))
         self.assertGreaterEqual(summary["total_active_seconds"], summary["script_seconds"])
+        self.assertEqual(set(summary["operation_timings_by_command"]), {"prepare", "publish"})
+
+    def test_operation_timing_reports_concurrent_elapsed_and_summed_durations(self):
+        metrics = deploy.DeploymentMetrics()
+        with patch.object(deploy.time, "monotonic", side_effect=[0, 1, 2, 3, 4, 5]):
+            with metrics.phase("verification"):
+                with metrics.timing("https", "GET"):
+                    with metrics.timing("https", "GET"):
+                        pass
+        group = metrics.operation_timings()["verification"]["https"]
+        stats = group["operations"]["GET"]
+        self.assertEqual(stats["count"], 2)
+        self.assertEqual(stats["sum_seconds"], 4)
+        self.assertEqual(stats["elapsed_seconds"], 3)
+        self.assertEqual(group["elapsed_seconds"], 3)
+        self.assertEqual(stats["median_seconds"], 2)
+        self.assertEqual(stats["p95_seconds"], 3)
+
+    def test_snapshot_includes_time_spent_aggregating_operation_timings(self):
+        metrics = deploy.DeploymentMetrics()
+        metrics.started = 10
+        def aggregate():
+            self.assertEqual(deploy.time.monotonic(), 10)
+            return {}
+        with patch.object(metrics, "operation_timings", side_effect=aggregate), \
+                patch.object(deploy.time, "monotonic", side_effect=[10, 12]):
+            snapshot = metrics.snapshot("publish")
+        self.assertEqual(snapshot["active_seconds"], 2)
+
+    def test_root_read_avoids_duplicate_directory_check_and_rejects_substituted_parent(self):
+        self.remote.metrics = deploy.DeploymentMetrics()
+        self.assertEqual(self.remote.read("index.html"), self.placeholder)
+        self.assertEqual(self.remote.metrics.operations["lstat"], 5)
+        self.assertEqual(self.remote.metrics.operations["normalize"], 3)
+        self.assertEqual(self.remote.metrics.operation_timings()["other"]["sftp"]["operations"]["close"]["count"], 1)
+        original_root = self.swap_root_parent()
+        with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+            self.remote.read("index.html")
+        self.assertEqual((original_root / "index.html").read_bytes(), self.placeholder)
+        self.assertEqual((self.other_site / "index.html").read_bytes(), b"other site")
+
+    def test_existing_directory_uses_one_stat_per_component(self):
+        (self.root / "en").mkdir()
+        self.remote.metrics = deploy.DeploymentMetrics()
+        self.assertEqual(self.remote.directory("en"), self.root / "en")
+        self.assertEqual(self.remote.metrics.operations["lstat"], 2)
+        self.assertEqual(self.remote.metrics.operations["normalize"], 2)
+        (self.root / "en").rmdir()
+        (self.root / "en").symlink_to(self.other_site, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+            self.remote.directory("en")
+
+    def test_repeat_http_checks_run_concurrently_between_manifest_checks(self):
+        css = self.make_versioned(self.first)
+        self.digest1 = deploy.digest(deploy.release(deploy.file_map(self.first), self.first_commit))
+        self.publish_first()
+        checksum = deploy.digest(deploy.release(deploy.file_map(self.first), self.second_commit))
+        deploy.prepare(self.remote, self.first, self.backup2, self.second_commit, checksum, "102", "1")
+        deploy.publish(self.remote, self.first, self.backup2, self.second_commit, checksum)
+        barrier = Barrier(4, timeout=5)
+        lock = Lock()
+        manifests = []
+        completed = []
+
+        def fetch(path, *, include_body=False, exact=False):
+            if path == deploy.MANIFEST:
+                with lock:
+                    manifests.append(tuple(completed))
+            else:
+                with lock:
+                    self.assertEqual(len(manifests), 1)
+                barrier.wait()
+            response = self.fetch_local_public(path, include_body=include_body, exact=exact)
+            if path != deploy.MANIFEST:
+                with lock:
+                    completed.append(path)
+            return response
+
+        integrity.verify_target_public(self.backup2, "after", fetch)
+        self.assertEqual(manifests[0], ())
+        self.assertCountEqual(manifests[1], ["", "en/", "ru/", css])
+
+    def test_failed_canonical_check_does_not_start_affected_path_checks(self):
+        self.publish_first()
+        self.prepare_second()
+        self.publish_second()
+        calls = []
+
+        def fetch(path, **kwargs):
+            calls.append(path)
+            if not path:
+                return integrity.Response(404)
+            return self.fetch_local_public(path, **kwargs)
+
+        with self.assertRaisesRegex(ValueError, "Canonical page /: HTTP 404"):
+            integrity.verify_target_public(self.backup2, "after", fetch)
+        self.assertEqual(calls[0], deploy.MANIFEST)
+        self.assertIn("", calls)
+        self.assertEqual(calls.count(deploy.MANIFEST), 1)
+        self.assertEqual(len(calls), len(set(calls)))
+        self.assertTrue(set(calls).issubset({deploy.MANIFEST, "", "en/", "ru/"}))
+        self.assertTrue((self.root / deploy.PENDING).is_file())
+
+    def test_failed_affected_check_does_not_schedule_remaining_paths(self):
+        called = []
+        state = integrity.PublicCheckState()
+
+        def check(number):
+            called.append(number)
+            if number == 0:
+                return "public file mismatch"
+            self.assertTrue(state.cancelled.wait(5))
+
+        with integrity.ThreadPoolExecutor(max_workers=integrity.PUBLIC_WORKERS) as pool:
+            with self.assertRaisesRegex(ValueError, "public file mismatch"):
+                integrity.verify_checks(pool, (lambda number=number: check(number) for number in range(40)), state)
+        self.assertIn(0, called)
+        self.assertTrue(set(called).issubset(range(integrity.PUBLIC_WORKERS)))
+
+    def test_failed_canonical_check_interrupts_running_retry_wait(self):
+        self.publish_first()
+        self.prepare_second()
+        self.publish_second()
+        calls = []
+        waiting = Event()
+        cancelled = Event()
+        original_wait = cancelled.wait
+
+        def wait_for_cancellation(delay):
+            waiting.set()
+            self.assertEqual(delay, 1)
+            return original_wait(delay)
+
+        def fetch_public(path, **kwargs):
+            calls.append(path)
+            if not path:
+                self.assertTrue(waiting.wait(5))
+                return integrity.Response(404)
+            if path == "en/":
+                return integrity.Response(503)
+            return self.fetch_local_public(path, **kwargs)
+
+        with patch.object(integrity, "Event", return_value=cancelled), \
+                patch.object(cancelled, "wait", side_effect=wait_for_cancellation), \
+                patch.object(integrity, "fetch_public", side_effect=fetch_public):
+            with self.assertRaisesRegex(ValueError, "Canonical page /: HTTP 404"):
+                integrity.verify_target_public(self.backup2, "after")
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(calls.count("en/"), 1)
+        self.assertEqual(calls.count(deploy.MANIFEST), 1)
+        self.assertTrue(set(calls).issubset({deploy.MANIFEST, "", "en/", "ru/"}))
+        self.assertTrue((self.root / deploy.PENDING).is_file())
+
+    def test_failed_canonical_check_prevents_retry_during_timing_setup(self):
+        self.publish_first()
+        self.prepare_second()
+        self.publish_second()
+        calls = []
+        retry_ready = Event()
+        cancelled = Event()
+        worker = local()
+        metrics = deploy.DeploymentMetrics()
+        original_timing = metrics.timing
+
+        @contextlib.contextmanager
+        def delayed_timing(subsystem, operation, **kwargs):
+            if operation == "GET" and getattr(worker, "retry", False):
+                # Simulate descheduling after retry backoff but before the
+                # request is admitted at the timing boundary.
+                retry_ready.set()
+                self.assertTrue(cancelled.wait(5))
+            with original_timing(subsystem, operation, **kwargs):
+                yield
+
+        def fetch_public(path, **kwargs):
+            calls.append(path)
+            if not path:
+                self.assertTrue(retry_ready.wait(5))
+                return integrity.Response(404)
+            if path == "en/":
+                worker.retry = True
+                return integrity.Response(503)
+            return self.fetch_local_public(path, **kwargs)
+
+        with patch.object(integrity, "Event", return_value=cancelled), \
+                patch.object(metrics, "timing", side_effect=delayed_timing), \
+                patch.object(integrity, "fetch_public", side_effect=fetch_public):
+            with self.assertRaisesRegex(ValueError, "Canonical page /: HTTP 404"):
+                integrity.verify_target_public(self.backup2, "after", metrics=metrics)
+        self.assertTrue(retry_ready.is_set() and cancelled.is_set())
+        self.assertEqual(calls.count("en/"), 1)
+        self.assertEqual(calls.count(deploy.MANIFEST), 1)
+        self.assertTrue(set(calls).issubset({deploy.MANIFEST, "", "en/", "ru/"}))
+        timings = metrics.operation_timings()["other"]["https"]["operations"]
+        self.assertEqual(timings["GET"]["count"], len(calls))
+        self.assertEqual(timings["retry_wait"]["count"], 1)
+        self.assertTrue((self.root / deploy.PENDING).is_file())
 
     def recorded_github(self, backup, state="after", successful=True, schema=integrity.RECORD_SCHEMA):
         github = Mock(spec=integrity.GitHub)
@@ -1204,7 +1402,7 @@ class DeploymentTests(unittest.TestCase):
         deploy.publish(self.remote, self.first, self.backup1, self.first_commit, self.digest1)
         deploy.finish(self.remote, self.backup1, "after")
         github, _, _ = self.recorded_github(self.backup1, successful=False, schema=1)
-        def replace_verified_plan(*args):
+        def replace_verified_plan(*args, **kwargs):
             replacement = json.loads(deploy.json_bytes(plan))
             replacement["directories"]["assets"] = True
             plan_path.write_bytes(deploy.json_bytes(replacement))
@@ -1389,7 +1587,7 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(integrity, "verify_target_public") as verify:
             verify.side_effect = lambda *args, **kwargs: self.assertIsNotNone(self.remote.read(deploy.OPERATION_LOCK))
             integrity.restore_release(github, self.remote, self.backup2)
-            verify.assert_called_once_with(self.backup2, "before")
+            verify.assert_called_once_with(self.backup2, "before", metrics=self.remote.metrics)
         self.assertIsNone(self.remote.read(deploy.OPERATION_LOCK))
         self.assert_release(self.first, self.first_commit)
         self.assertEqual(github.api.call_count, 2)
@@ -1439,7 +1637,7 @@ class DeploymentTests(unittest.TestCase):
             return self.fetch_local_public(path, **kwargs)
 
         verify = integrity.verify_target_public
-        with patch.object(integrity, "verify_target_public", side_effect=lambda backup, state: verify(backup, state, fetch)):
+        with patch.object(integrity, "verify_target_public", side_effect=lambda backup, state, **kwargs: verify(backup, state, fetch, **kwargs)):
             changed = self.root / "robots.txt"
             original = changed.read_bytes()
             changed.write_bytes(b"corrupt")

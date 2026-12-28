@@ -1,0 +1,69 @@
+name: Prepare deployment runtime
+
+on:
+  workflow_call:
+    inputs:
+      publish_artifact:
+        type: boolean
+        default: false
+    outputs:
+      artifact_id:
+        value: ${{ jobs.runtime.outputs.artifact_id }}
+      image_id:
+        value: ${{ jobs.runtime.outputs.image_id }}
+      archive_sha256:
+        value: ${{ jobs.runtime.outputs.archive_sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      image_id: ${{ steps.package.outputs.image_id }}
+      archive_sha256: ${{ steps.package.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build the locked deployment runtime
+        run: docker build --platform linux/amd64 --tag world-illustrated-deployment-runtime --file deploy-env/Dockerfile build-env
+      - name: Package the deployment runtime
+        id: package
+        run: |
+          set -o pipefail
+          image_id=$(docker image inspect --format '{{.Id}}' world-illustrated-deployment-runtime)
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          archive="$RUNNER_TEMP/deployment-runtime.tar.gz"
+          docker image save "$image_id" | gzip -1 > "$archive"
+          archive_sha256=$(sha256sum "$archive" | cut -d ' ' -f 1)
+          printf 'image_id=%s\narchive_sha256=%s\n' "$image_id" "$archive_sha256" >> "$GITHUB_OUTPUT"
+      - name: Verify the packaged runtime through the protected wrapper
+        env:
+          DEPLOYMENT_RUNTIME_IMAGE: ${{ steps.package.outputs.image_id }}
+          DEPLOYMENT_RUNTIME_ARCHIVE_SHA256: ${{ steps.package.outputs.archive_sha256 }}
+        run: |
+          docker image rm world-illustrated-deployment-runtime
+          bash scripts/deployment-runtime.sh load "$RUNNER_TEMP/deployment-runtime.tar.gz"
+          bash scripts/deployment-runtime.sh run start-recovery-metrics --metrics-file /run-data/runtime-check.json
+          python3 -B -c 'import json, sys; step, = json.load(open(sys.argv[1])); assert step["command"] == "recovery_preparation" and step["active_seconds"] >= 0' \
+            "$RUNNER_TEMP/world-illustrated-deployment/runtime-check.json"
+      - name: Verify the deployment runtime without network access
+        env:
+          DEPLOYMENT_RUNTIME_IMAGE: ${{ steps.package.outputs.image_id }}
+        run: |
+          docker run --rm --platform linux/amd64 --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,exec \
+            --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$PWD:/work:ro" \
+            "$DEPLOYMENT_RUNTIME_IMAGE" bash -ec 'python3 --version; python3 -c "import paramiko; print(paramiko.__version__)"; gh --version; python3 -B -m unittest scripts.test_deploy_site scripts.test_production_integrity scripts.test_deployment_runtime'
+      - name: Upload the locked deployment runtime
+        if: inputs.publish_artifact
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deployment-runtime-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/deployment-runtime.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90

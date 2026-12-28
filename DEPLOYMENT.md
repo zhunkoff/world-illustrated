@@ -7,6 +7,19 @@ in [HOSTING.md](HOSTING.md). The **Deploy production** workflow reuses the CI
 build and deploys its validated root-path artifact for the exact `main` commit.
 Artifact generation uses the same pinned `linux/amd64` toolchain as pull-request
 CI. See [the build environment update procedure](DEVELOPMENT.md#update-the-reference-build-environment).
+The workflow also prepares a separate lightweight deployment runtime before
+approval. Its [Dockerfile](deploy-env/Dockerfile) uses a digest-pinned Debian
+base and the same signed Debian snapshot as the reference build. It contains
+Python, Paramiko, the GitHub CLI and CA certificates. CI packages the runtime,
+removes the build tag, reloads and authenticates the archive through the same
+wrapper as production, exercises its non-root invocation, and runs its tests
+without network access. The deployment run uploads the verified archive as an
+authenticated Actions artifact for that run. Publication and recovery download it by artifact ID,
+verify the archive SHA-256 and loaded image ID and run it without installing
+dependencies from the network or pulling a missing image. The active deployment job includes runtime
+download, loading and container startup. Source files and downloaded site
+artifacts are mounted read-only; only the run's backup and metrics directory
+and step summary are writable.
 The deployment runs in the protected `production` environment, which permits
 only the `main` branch and requires the repository owner's manual approval.
 The environment secrets `SFTP_USERNAME` and `SFTP_PRIVATE_KEY` supply the
@@ -20,7 +33,8 @@ To publish a release:
 
 1. In GitHub **Actions → Deploy production → Run workflow**, select `main`
    and leave `rollback_run_id` empty. The workflow builds the selected commit,
-   checks both base paths, and uploads `site-<commit SHA>`.
+   checks both base paths, and uploads `site-<commit SHA>`. It also builds and
+   verifies the deployment runtime before approval.
 2. Review the build result and source commit, then approve the `production`
    deployment in GitHub. The job downloads the exact artifact ID and requires
    matching archive and site checksums. It checks the SFTP server's pinned
@@ -124,6 +138,48 @@ at the file-handle and protocol boundaries. Their actual paths, payloads,
 classification and bytes must match the verified delta and control files.
 The worker and host independently reconcile publication and recovery totals
 with the measured operation steps, including the local artifact handoff.
+Issue #149 adds per-phase SFTP, SSH connection, HTTPS and GitHub API timing
+evidence. The operation timings include attempted call counts, exceptions,
+minimum, median, 95th percentile, maximum and summed durations. The elapsed
+duration of overlapping requests is counted once. GitHub API calls are grouped
+by method and endpoint class, with DNS/TCP/TLS connection setup measured separately,
+without recording request targets or credentials.
+The combined production summary retains the timing groups for each command;
+workflow job and step
+timestamps cover setup, runtime download and loading outside the scripts.
+The GitHub API uses a persistent authenticated HTTPS connection in an isolated
+worker process during the protected deployment. The parent enforces a 60-second
+deadline across worker startup, DNS, connection, response and at most one retry
+after a GET transport failure. A timed-out worker is terminated and reaped;
+uncertain mutations are never replayed. The parent records supervised call time
+and the worker reports request and connection timing boundaries. Recovery
+source-run and artifact lookup use the same client, publishing their timing
+summary immediately, even when lookup fails or restoration does not start.
+Manual commands continue to use authenticated `gh`.
+The canonical-page and exact active stylesheet requests run concurrently first.
+Successful checks permit the bounded concurrent affected-path verification.
+First-failure publication, scheduling and admission of each HTTP attempt share
+a lock. A retry cancelled before admission sends no request and contributes no
+GET attempt to the metrics. Retry waits are interrupted and already admitted
+requests are drained concurrently. The initial and final manifest checks
+bracket the entire successful workload. The benchmark
+recomputes operation statistics and subsystem elapsed times from recorded
+individual intervals, reconciles each with the independent native operation
+intervals, and validates exclusive phase windows, successful SSH connection
+before opening the SFTP session, session setup before any SFTP or HTTP call,
+preparation and staging SFTP calls before public verification, and the
+bracketing manifest checks. The host and worker also require all canonical-page
+and exact active stylesheet responses to finish before affected-path requests
+begin, reconcile HTTP event order with native timing intervals, and enforce
+the eight-request concurrency limit in event order, native intervals and
+instrumented GET intervals. The recorded GET intervals are partitioned by
+the initial manifest, canonical-page/active-CSS gate, affected-path checks
+and final manifest, and matched one-to-one with native observations within
+each stage. All three timing representations must respect the same stage
+boundaries, without overlap between stages. Its active interval includes the cost of
+aggregating statistics and recording timing evidence. It uses in-memory release records,
+so production API latency and the end-to-end production target must be measured
+on approved runs.
 The worker also checks the recovery backup, entire published
 inventory and retained stylesheet versions. The independent full-file and
 fixture checks run outside the measured deployment interval. The host certifies

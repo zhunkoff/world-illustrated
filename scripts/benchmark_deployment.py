@@ -1,6 +1,6 @@
 """Measure incremental publication against an isolated OpenSSH and HTTP server."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import errno
@@ -31,8 +31,8 @@ from urllib.parse import quote
 from urllib.request import build_opener, ProxyHandler, Request
 from uuid import uuid4
 
-from scripts import deploy_site as deploy, production_integrity as integrity, stylesheet
-from scripts.run_deployment_benchmark import (ALL_SCENARIOS, CURRENT_SCENARIOS, NETWORK_PROFILES, SIZES, SCALE_SCENARIOS,
+from scripts import deploy_site as deploy, github_api_transport, production_integrity as integrity, stylesheet
+from scripts.run_deployment_benchmark import (ALL_SCENARIOS, CODE_FILES, CURRENT_SCENARIOS, NETWORK_PROFILES, SIZES, SCALE_SCENARIOS,
                                               initial_report, output_session, parse_args, require, write_atomic, write_report)
 
 GUIDE = "unit-conversion"
@@ -403,6 +403,8 @@ def public_server(root):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         def fetch(path, *, include_body=False, exact=False):
+            require(observation.metrics is not None, "HTTP requests outside measured operation")
+            observed_started = time.monotonic() - observation.metrics.started
             target = f"/{quote(path, safe='/')}"
             headers = {"Accept-Encoding": "identity"}
             if not exact:
@@ -428,12 +430,15 @@ def public_server(root):
                 result = integrity.Response(status, content_type=content_type)
                 error.close()
             completed = observation.mark()
+            observed_completed = time.monotonic() - observation.metrics.started
             require(content_length is not None and content_length.isdecimal(), "Missing or invalid benchmark HTTP Content-Length")
             observation.responses.append({"target": target, "path": path, "exact": exact,
                                           "body_included": result.body is not None, "status": status,
                                           "sha256": digest, "bytes": body_bytes, "reported_bytes": result.size,
                                           "content_type": content_type, "content_length": int(content_length),
                                           "started": started, "completed": completed,
+                                          "observed_started_seconds": observed_started,
+                                          "observed_completed_seconds": observed_completed,
                                           "verification_pass": verification_pass})
             return result
         try:
@@ -479,8 +484,12 @@ class ObservedRemote(deploy.RemoteSite):
 class ClientOperations:
     """Count outermost SFTP API calls independently of RemoteSite.call."""
 
-    def __init__(self):
+    def __init__(self, metrics):
+        self.metrics = metrics
         self.counts = Counter()
+        self.counts_by_phase = defaultdict(Counter)
+        self.seconds_by_phase = defaultdict(Counter)
+        self.intervals_by_phase = defaultdict(lambda: defaultdict(list))
         self.active = False
 
     def instrument(self, target, names):
@@ -492,11 +501,20 @@ class ClientOperations:
         def counted(*args, **kwargs):
             if self.active:
                 return method(*args, **kwargs)
+            phase = self.metrics.phase_name or "other"
             self.counts[name] += 1
+            self.counts_by_phase[phase][name] += 1
             self.active = True
+            started = time.monotonic()
+            failed = True
             try:
-                return method(*args, **kwargs)
+                result = method(*args, **kwargs)
+                failed = False
+                return result
             finally:
+                finished = time.monotonic()
+                self.seconds_by_phase[phase][name] += finished - started
+                self.intervals_by_phase[phase][name].append((started, finished, failed))
                 self.active = False
         return counted
 
@@ -506,20 +524,16 @@ class ObservedMetrics(deploy.DeploymentMetrics):
 
     def __init__(self):
         super().__init__()
-        self.phase_name = None
         self.verification_pass = 0
+        self.ssh_seconds = {}
+        self.ssh_intervals = {}
 
     @contextmanager
     def phase(self, name):
-        previous = self.phase_name
-        self.phase_name = name
         if name == "verification":
             self.verification_pass += 1
-        try:
-            with super().phase(name):
-                yield
-        finally:
-            self.phase_name = previous
+        with super().phase(name):
+            yield
 
     @property
     def read_pass(self):
@@ -606,7 +620,7 @@ ForceCommand internal-sftp -d {self.home}
                 self.read_requests = {}
                 self.wire_reads = Counter()
                 self.missing_paths = set()
-                self.client_operations = ClientOperations()
+                self.client_operations = ClientOperations(metrics)
                 super().__init__(channel)
                 self.client_operations.instrument(self, (
                     "normalize", "lstat", "stat", "mkdir", "listdir", "listdir_attr", "open", "file",
@@ -675,9 +689,20 @@ ForceCommand internal-sftp -d {self.home}
 
         with paramiko.SSHClient() as ssh:
             ssh.get_host_keys().add(f"[127.0.0.1]:{self.port}", self.host_key.get_name(), self.host_key)
-            ssh.connect("127.0.0.1", port=self.port, username="root", pkey=self.key,
-                        allow_agent=False, look_for_keys=False, timeout=10)
-            with CountingSFTP.from_transport(ssh.get_transport()) as sftp:
+            with metrics.timing("ssh", "connect"):
+                started = time.monotonic()
+                ssh.connect("127.0.0.1", port=self.port, username="root", pkey=self.key,
+                            allow_agent=False, look_for_keys=False, timeout=10)
+                finished = time.monotonic()
+                metrics.ssh_seconds["connect"] = finished - started
+                metrics.ssh_intervals["connect"] = [(started, finished, False)]
+            with metrics.timing("ssh", "open_sftp"):
+                started = time.monotonic()
+                session = CountingSFTP.from_transport(ssh.get_transport())
+                finished = time.monotonic()
+                metrics.ssh_seconds["open_sftp"] = finished - started
+                metrics.ssh_intervals["open_sftp"] = [(started, finished, False)]
+            with session as sftp:
                 sftp.get_channel().settimeout(60)
                 remote = ObservedRemote(sftp, metrics, fail_at)
                 require(str(remote.root) == str(self.home / deploy.DOCUMENT_ROOT), "Unexpected SSH document root")
@@ -706,6 +731,9 @@ def measure(ssh, http, command, operation, *, fail_at=None):
             interrupted = False
         requests = dict(remote.sftp.requests)
         client_operations = dict(remote.sftp.client_operations.counts)
+        client_operations_by_phase = {phase: dict(counts) for phase, counts in remote.sftp.client_operations.counts_by_phase.items()}
+        client_seconds_by_phase = {phase: dict(seconds) for phase, seconds in remote.sftp.client_operations.seconds_by_phase.items()}
+        client_intervals = remote.sftp.client_operations.intervals_by_phase
         opened = remote.sftp.opened
         uploads = remote.sftp.uploads
         downloads = remote.sftp.downloads
@@ -716,6 +744,21 @@ def measure(ssh, http, command, operation, *, fail_at=None):
         require(not remote.sftp.read_requests, "Outstanding SFTP read responses")
     result = metrics.snapshot(command)
     result.pop("started_monotonic")
+    # Keep both the instrumented and independently observed call intervals so
+    # the host can recompute every statistic and check the actual phase windows.
+    def relative(events):
+        return [[start - metrics.started, end - metrics.started, failed] for start, end, failed in events]
+
+    operation_intervals = {}
+    for (phase, subsystem, name), events in metrics.timing_events.items():
+        operation_intervals.setdefault(phase, {}).setdefault(subsystem, {})[name] = relative(events)
+    result["operation_intervals"] = operation_intervals
+    result["phase_intervals"] = [[phase, start - metrics.started, end - metrics.started]
+                                 for phase, start, end in metrics.phase_intervals]
+    result["observed_client_intervals_by_phase"] = {phase: {name: relative(events) for name, events in operations.items()}
+                                                     for phase, operations in client_intervals.items()}
+    result["observed_ssh_intervals"] = {name: relative(events) for name, events in metrics.ssh_intervals.items()}
+    result["active_seconds"] = time.monotonic() - metrics.started
     # Hash and classify completed writes independently after the timed operation.
     observed_uploads = [(observed_relative(path, root), data, scope) for path, data, scope in uploads]
     observed_downloads = [(observed_relative(path, root), data, scope, verification_pass)
@@ -725,6 +768,8 @@ def measure(ssh, http, command, operation, *, fail_at=None):
     missing = [{"path": observed_relative(path, root), "verification_pass": verification_pass}
                for path, verification_pass in sorted(missing_paths)]
     return {**result, **http.take(), "observed_client_operations": client_operations,
+            "observed_client_operations_by_phase": client_operations_by_phase,
+            "observed_client_seconds_by_phase": client_seconds_by_phase, "observed_ssh_seconds": metrics.ssh_seconds,
             "wire_requests": requests, "opened": sorted({observed_relative(path, root) for path in opened}),
             "observed_uploads": observed_uploads, "wire_write_bytes": wire_write_bytes,
             "observed_downloads": observed_downloads, "wire_downloads": wire_downloads,
@@ -908,12 +953,50 @@ def expected_http_checks(affected, canonical, state, manifest_digest, command, i
     return checks
 
 
-def verify_http_evidence(step, expected):
+def verify_http_concurrency(intervals, evidence):
+    # Treat intervals as half-open: a completion at the next start releases
+    # the worker slot before that next request is counted.
+    boundaries = [(moment, change) for start, end in intervals
+                  for moment, change in ((start, 1), (end, -1))]
+    outstanding = 0
+    for _, change in sorted(boundaries):
+        outstanding += change
+        require(0 <= outstanding <= integrity.PUBLIC_WORKERS,
+                f"{evidence} exceeds the limit of {integrity.PUBLIC_WORKERS} concurrent HTTP requests")
+
+
+def http_verification_groups(responses, active_css):
+    manifests = sorted((event for event in responses if event["path"] == deploy.MANIFEST),
+                       key=lambda event: event["started"])
+    require(len(manifests) == 2, "Missing bracketing manifest timing intervals")
+    first, last = manifests
+    # Only the exact request for the active CSS belongs to the gate. Retired
+    # stylesheet checks and canonical-page file paths belong to the delta.
+    gate_paths = {(path.removesuffix("index.html"), False) for path in CANONICAL_PAGES} | {(active_css, True)}
+    gate = [event for event in responses if (event["path"], event["exact"]) in gate_paths]
+    require(len(gate) == len(gate_paths) and {(event["path"], event["exact"]) for event in gate} == gate_paths,
+            "Missing canonical-page or exact active stylesheet gate evidence")
+    affected = [event for event in responses
+                if event["path"] != deploy.MANIFEST and (event["path"], event["exact"]) not in gate_paths]
+    return [first], gate, affected, [last]
+
+
+def verify_http_stage_order(groups, evidence):
+    first, gate, affected, last = groups
+    middle = gate + affected
+    require(first[0][1] <= min(event[0] for event in middle) and max(event[1] for event in middle) <= last[0][0],
+            f"{evidence}: HTTP manifest checks must bracket all other public verification requests")
+    require(not affected or max(event[1] for event in gate) <= min(event[0] for event in affected),
+            f"{evidence}: canonical-page and exact active stylesheet checks must complete before affected paths")
+
+
+def verify_http_evidence(step, expected, *, active_css):
     requests = Counter((event["method"], event["target"], event["status"], event["verification_pass"])
                        for event in step["http_requests"])
     by_target = {event["target"]: event for event in step["http_requests"]}
     require(len(by_target) == len(step["http_requests"]), "Repeated HTTP server request target")
     order = set()
+    timing_bounds = []
     responses = Counter()
     observed = Counter()
     for event in step["http_responses"]:
@@ -938,6 +1021,11 @@ def verify_http_evidence(step, expected):
         require(all(type(moment) is int and moment > 0 and moment not in order for moment in moments)
                 and moments[0] < moments[1] < moments[2], "Invalid HTTP request and completion order")
         order.update(moments)
+        start, end = event["observed_started_seconds"], event["observed_completed_seconds"]
+        require(type(start) in {int, float} and type(end) in {int, float}
+                and math.isfinite(start) and math.isfinite(end) and 0 < start < end,
+                "Invalid independent HTTP timing interval")
+        timing_bounds.extend((moment, start, end) for moment in moments)
         verification_pass = event["verification_pass"]
         require(type(verification_pass) is int and verification_pass > 0 and verification_pass == step["verification_pass"] - 1,
                 "HTTP response observed outside public verification pass")
@@ -947,12 +1035,20 @@ def verify_http_evidence(step, expected):
     require(requests == responses, "Actual HTTP server requests differ from completed client responses")
     require(observed == expected, "HTTP response evidence differs from required public verification checks")
     if expected:
-        manifests = sorted((event for event in step["http_responses"] if event["path"] == deploy.MANIFEST),
-                           key=lambda event: event["started"])
-        first, last = manifests
-        require(all(event["started"] > first["completed"] for event in step["http_responses"] if event is not first)
-                and all(event["completed"] < last["started"] for event in step["http_responses"] if event is not last),
-                "HTTP manifest checks must bracket all other public verification requests")
+        groups = http_verification_groups(step["http_responses"], active_css)
+        for start_key, end_key, evidence in (("started", "completed", "HTTP event order"),
+                                              ("observed_started_seconds", "observed_completed_seconds", "Observed HTTP intervals")):
+            verify_http_stage_order([[(event[start_key], event[end_key]) for event in group] for group in groups], evidence)
+            verify_http_concurrency(((event[start_key], event[end_key]) for event in step["http_responses"]), evidence)
+
+        # Request and server sequence marks occur inside the independently
+        # observed interval, but a thread may be descheduled before a mark.
+        # Check that the recorded sequence can fit those windows without
+        # requiring concurrent start marks to have identical timestamp order.
+        earliest = 0.0
+        for _, start, end in sorted(timing_bounds):
+            earliest = max(earliest, start)
+            require(earliest <= end, "HTTP event order contradicts observed timing intervals")
 
 
 def verify_publication_evidence(sample):
@@ -968,12 +1064,21 @@ def verify_publication_evidence(sample):
         state = "before" if step["command"] == "restore" else "after"
         expected = expected_http_checks(affected, canonical, state, sample[f"manifest_{state}_sha256"],
                                         step["command"], step["interrupted"])
-        verify_http_evidence(step, expected)
+        active = stylesheet.active_path(path for path, values in affected.items() if values[state] is not None) if expected else None
+        verify_http_evidence(step, expected, active_css=active)
     state = "before" if sample["scenario"] == "interrupted" else "after"
     retained = sorted(path for path, values in affected.items() if values[state] is None and stylesheet.path_digest(path) is not None)
     expected_audit = {"checked_public_files": sample[f"public_files_{state}"],
                       "retained_stylesheets": retained, "manifest_sha256": sample[f"manifest_{state}_sha256"]}
     require(sample.get("verified_release") == expected_audit, "Final release audit summary differs from verified workload")
+
+
+def verify_sample_operation_timings(sample):
+    affected = sample["affected_checksums"]
+    for step in sample["steps"]:
+        state = "before" if step["command"] == "restore" else "after"
+        active = stylesheet.active_path(path for path, values in affected.items() if values[state] is not None) if step["http_responses"] else None
+        verify_operation_timings(step, active_css=active)
 
 
 def verify_downloads(step, before, after, manifests, *, marker=None, retention=None):
@@ -1121,6 +1226,261 @@ def verify_sample_metrics(sample):
         reconcile_metrics("Recovery", sample["rollback"], steps[2:])
 
 
+def verify_operation_timings(step, *, active_css):
+    """Reconcile timings with independent calls, phase attribution and durations."""
+    tolerance = 1e-8
+
+    def positive_duration(value):
+        return type(value) in {int, float} and math.isfinite(value) and value > 0
+
+    phase_seconds = step["phase_seconds"]
+    other_seconds = step["active_seconds"] - math.fsum(phase_seconds.values())
+    expected_counts = defaultdict(dict)
+    expected_seconds = defaultdict(dict)
+    observed_counts = step["observed_client_operations_by_phase"]
+    observed_seconds = step["observed_client_seconds_by_phase"]
+    require(observed_counts.keys() == observed_seconds.keys(), "Missing independent SFTP phase timing evidence")
+    total = Counter()
+    for phase, counts in observed_counts.items():
+        require(counts and counts.keys() == observed_seconds[phase].keys()
+                and all(type(count) is int and count > 0 for count in counts.values()), "Invalid observed SFTP phase counts")
+        total.update(counts)
+        expected_counts[phase]["sftp"] = counts
+        expected_seconds[phase]["sftp"] = observed_seconds[phase]
+    require(total == step["observed_client_operations"], "Independent SFTP phase counts differ from observed operations")
+    expected_counts["other"]["ssh"] = {"connect": 1, "open_sftp": 1}
+    expected_seconds["other"]["ssh"] = step["observed_ssh_seconds"]
+    http_intervals = []
+    for response in step["http_responses"]:
+        start, end = response["observed_started_seconds"], response["observed_completed_seconds"]
+        require(positive_duration(start) and positive_duration(end) and start < end <= step["active_seconds"],
+                "Invalid independent HTTP timing interval")
+        http_intervals.append((start, end))
+    if http_intervals:
+        expected_counts["verification"]["https"] = {"GET": len(http_intervals)}
+        expected_seconds["verification"]["https"] = {"GET": math.fsum(end - start for start, end in http_intervals)}
+
+    require(isinstance(step.get("operation_timings"), dict), "Missing operation timing evidence")
+    timings = step["operation_timings"]
+    require(timings.keys() == expected_counts.keys(), "Unexpected or missing operation timing phase")
+    for phase, subsystems in timings.items():
+        require(phase == "other" or phase in phase_seconds, "Unexpected timing phase")
+        limit = other_seconds if phase == "other" else phase_seconds[phase]
+        require(subsystems.keys() == expected_counts[phase].keys(), "Unexpected timing subsystem in phase")
+        for subsystem, group in subsystems.items():
+            elapsed = group["elapsed_seconds"]
+            operations = group["operations"]
+            require(operations and positive_duration(elapsed) and elapsed <= limit + tolerance,
+                    "Invalid subsystem elapsed duration")
+            observed = expected_seconds[phase][subsystem]
+            counts = expected_counts[phase][subsystem]
+            require(operations.keys() == observed.keys() == counts.keys()
+                    and {name: stats["count"] for name, stats in operations.items()} == counts,
+                    f"Timed {subsystem.upper()} calls differ from observed operations in phase")
+            for name, stats in operations.items():
+                count, exceptions = stats["count"], stats["exceptions"]
+                require(type(count) is int and count > 0 and type(exceptions) is int and 0 <= exceptions <= count,
+                        "Invalid timed operation counts")
+                durations = [stats[key] for key in ("min_seconds", "median_seconds", "p95_seconds", "max_seconds",
+                                                     "elapsed_seconds", "sum_seconds")]
+                minimum, _, _, maximum, operation_elapsed, total_seconds = durations
+                require(all(positive_duration(value) for value in durations)
+                        and all(left <= right + tolerance for left, right in zip(durations, durations[1:]))
+                        and operation_elapsed <= elapsed + tolerance
+                        and positive_duration(observed[name]) and observed[name] <= total_seconds + tolerance
+                        and minimum * (count - 1) + maximum <= total_seconds + tolerance
+                        and total_seconds <= maximum * (count - 1) + minimum + tolerance
+                        and (count != 1 or abs(maximum - minimum) <= tolerance),
+                        "Invalid timed operation durations")
+                if subsystem != "https":
+                    require(math.isclose(operation_elapsed, total_seconds, rel_tol=0, abs_tol=tolerance),
+                            "Serial operation duration differs from elapsed time")
+            sum_elapsed = math.fsum(stats["elapsed_seconds"] for stats in operations.values())
+            require(elapsed <= sum_elapsed + tolerance,
+                    "Invalid subsystem elapsed duration")
+            if subsystem != "https":
+                require(math.isclose(elapsed, sum_elapsed, rel_tol=0, abs_tol=tolerance),
+                        "Serial subsystem duration differs from elapsed time")
+            else:
+                # The independently observed HTTP intervals are inside the
+                # corresponding instrumented calls, including when they overlap.
+                independent_elapsed = deploy.DeploymentMetrics.elapsed((start, end, False) for start, end in http_intervals)
+                require(independent_elapsed <= operations["GET"]["elapsed_seconds"] + tolerance,
+                        "HTTP elapsed time is shorter than observed response intervals")
+    verify_timing_intervals(step, active_css=active_css)
+
+
+def interval_union(intervals):
+    """Recalculate wall time from ordered intervals without the deployment summary."""
+    end = 0.0
+    seconds = 0.0
+    for start, finish, _ in sorted(intervals):
+        seconds += max(0.0, finish - max(start, end))
+        end = max(end, finish)
+    return seconds
+
+
+def exclusive_phase_windows(step, tolerance):
+    """Turn the recorded nested phase spans into disjoint innermost windows."""
+    active = step["active_seconds"]
+    phases = step["phase_seconds"]
+    spans = step["phase_intervals"]
+    for phase, start, end in spans:
+        require(phase in phases and math.isfinite(start) and math.isfinite(end) and 0 <= start < end <= active,
+                "Invalid recorded phase interval")
+    stack = []
+    for phase, start, end in sorted(spans, key=lambda span: (span[1], -span[2])):
+        while stack and start >= stack[-1][2]:
+            stack.pop()
+        require(not stack or end <= stack[-1][2], "Crossing phase intervals")
+        stack.append((phase, start, end))
+
+    points = sorted({0.0, active, *(point for _, start, end in spans for point in (start, end))})
+    windows = defaultdict(list)
+    for start, end in zip(points, points[1:]):
+        enclosing = [span for span in spans if span[1] <= start and end <= span[2]]
+        phase = min(enclosing, key=lambda span: span[2] - span[1])[0] if enclosing else "other"
+        if windows[phase] and windows[phase][-1][1] == start:
+            windows[phase][-1] = (windows[phase][-1][0], end)
+        else:
+            windows[phase].append((start, end))
+    for phase, seconds in phases.items():
+        observed = math.fsum(end - start for start, end in windows[phase])
+        require(math.isclose(observed, seconds, rel_tol=0, abs_tol=tolerance), "Recorded phase intervals differ from phase duration")
+    return windows
+
+
+def verify_timing_intervals(step, *, active_css):
+    """Independently recompute distribution statistics and operation chronology."""
+    tolerance = 1e-8
+    active = step["active_seconds"]
+    windows = exclusive_phase_windows(step, tolerance)
+    timings = step["operation_timings"]
+    raw = step["operation_intervals"]
+    require(raw.keys() == timings.keys(), "Missing recorded operation intervals")
+    independent = defaultdict(dict)
+    for phase, operations in step["observed_client_intervals_by_phase"].items():
+        independent[phase]["sftp"] = operations
+    independent["other"]["ssh"] = step["observed_ssh_intervals"]
+    responses = step["http_responses"]
+    if responses:
+        independent["verification"]["https"] = {"GET": [
+            [r["observed_started_seconds"], r["observed_completed_seconds"], False] for r in responses]}
+    require(independent.keys() == raw.keys(), "Missing independent operation intervals")
+
+    def valid(events, phase):
+        require(events, "Missing recorded operation intervals")
+        for start, end, failed in events:
+            require(type(failed) is bool and type(start) in {int, float} and type(end) in {int, float}
+                    and math.isfinite(start) and math.isfinite(end) and 0 <= start < end <= active
+                    and any(left - tolerance <= start and end <= right + tolerance for left, right in windows[phase]),
+                    "Operation interval is outside its measured phase")
+
+    def contains(outer, inner):
+        return outer[0] - tolerance <= inner[0] and inner[1] <= outer[1] + tolerance and outer[2] == inner[2]
+
+    def match_intervals(events, observed, concurrent):
+        require(len(events) == len(observed), "Recorded intervals differ from independently observed call count")
+        if not concurrent:
+            require(all(contains(outer, inner) for outer, inner in zip(sorted(events), sorted(observed))),
+                    "Serial operation interval differs from independently observed call")
+            return
+        # A concurrent worker can be descheduled between its timing start and
+        # the native HTTP call. Match containment, not identical start order.
+        remaining = list(events)
+        for inner in sorted(observed):
+            matches = [outer for outer in remaining if contains(outer, inner)]
+            require(matches, "HTTP timing interval differs from independently observed response")
+            remaining.remove(min(matches, key=lambda event: event[1]))
+
+    def match_http_stages(events):
+        response_groups = http_verification_groups(responses, active_css)
+        observed_groups = [[[response["observed_started_seconds"], response["observed_completed_seconds"], False]
+                            for response in group] for group in response_groups]
+        verify_http_stage_order(observed_groups, "Observed HTTP intervals")
+        # The successful protocol has disjoint stages with known call counts.
+        # Partition the measured intervals by chronological start and match
+        # containment within each stage. A global match alone could hide a
+        # measured affected-path call overlapping the gate or a manifest.
+        ordered = sorted(events)
+        recorded_groups = []
+        offset = 0
+        for group in observed_groups:
+            recorded_groups.append(ordered[offset:offset + len(group)])
+            offset += len(group)
+        require(offset == len(ordered), "Recorded intervals differ from independently observed call count")
+        verify_http_stage_order(recorded_groups, "Instrumented HTTP intervals")
+        for recorded_group, observed_group in zip(recorded_groups, observed_groups, strict=True):
+            match_intervals(recorded_group, observed_group, concurrent=True)
+
+    for phase, subsystems in raw.items():
+        require(subsystems.keys() == timings[phase].keys() == independent[phase].keys(), "Unexpected operation interval subsystem")
+        phase_events = []
+        subsystem_wall = []
+        for subsystem, operations in subsystems.items():
+            group = timings[phase][subsystem]
+            require(operations.keys() == group["operations"].keys() == independent[phase][subsystem].keys(),
+                    "Unexpected operation interval names")
+            subsystem_events = []
+            for name, events in operations.items():
+                native = independent[phase][subsystem][name]
+                valid(events, phase)
+                valid(native, phase)
+                if subsystem == "https":
+                    match_http_stages(events)
+                else:
+                    match_intervals(events, native, concurrent=False)
+                durations = sorted(end - start for start, end, _ in events)
+                stats = group["operations"][name]
+                expected = {"count": len(events), "exceptions": sum(failed for _, _, failed in events),
+                            "min_seconds": durations[0], "median_seconds": statistics.median(durations),
+                            "p95_seconds": durations[math.ceil(0.95 * len(durations)) - 1], "max_seconds": durations[-1],
+                            "sum_seconds": math.fsum(durations), "elapsed_seconds": interval_union(events)}
+                require(all(math.isclose(stats[key], value, rel_tol=0, abs_tol=tolerance) for key, value in expected.items()),
+                        "Operation statistics differ from recorded individual intervals")
+                native_seconds = math.fsum(end - start for start, end, _ in native)
+                if subsystem == "sftp":
+                    observed_seconds = step["observed_client_seconds_by_phase"][phase][name]
+                elif subsystem == "ssh":
+                    observed_seconds = step["observed_ssh_seconds"][name]
+                else:
+                    observed_seconds = native_seconds
+                require(math.isclose(native_seconds, observed_seconds, rel_tol=0, abs_tol=tolerance),
+                        "Independent duration totals differ from recorded intervals")
+                subsystem_events.extend(events)
+            wall = interval_union(subsystem_events)
+            require(math.isclose(wall, group["elapsed_seconds"], rel_tol=0, abs_tol=tolerance),
+                    "Subsystem elapsed time differs from recorded intervals")
+            if subsystem != "https":
+                require(math.isclose(wall, math.fsum(end - start for start, end, _ in subsystem_events),
+                                     rel_tol=0, abs_tol=tolerance), "Overlapping serial operation intervals")
+            phase_events.extend(subsystem_events)
+            subsystem_wall.append(wall)
+        require(math.isclose(interval_union(phase_events), math.fsum(subsystem_wall), rel_tol=0, abs_tol=tolerance),
+                "SFTP, SSH and HTTP subsystem intervals overlap")
+
+    # Phase membership and non-overlap alone allow two consistently shifted
+    # sets of intervals to describe operations before the connection existed.
+    # The benchmark opens exactly one SSH connection and SFTP session per step.
+    ssh = raw["other"]["ssh"]
+    connect, session = ssh["connect"][0], ssh["open_sftp"][0]
+    require(not connect[2] and not session[2] and connect[1] <= session[0] + tolerance,
+            "SSH connection must succeed before opening the SFTP session")
+    require(all(session[1] <= event[0] + tolerance for subsystems in raw.values()
+                for subsystem, operations in subsystems.items() if subsystem != "ssh"
+                for events in operations.values() for event in events),
+            "SFTP session must be open before SFTP and HTTPS operations")
+
+    if responses:
+        http_events = raw["verification"]["https"]["GET"]
+        verify_http_concurrency(((start, end) for start, end, _ in http_events), "Instrumented HTTP intervals")
+        http_start = min(event[0] for event in http_events)
+        staging_calls = [event for phase in ("preparation_backup", "staging_publish")
+                         for events in raw.get(phase, {}).get("sftp", {}).values() for event in events]
+        require(staging_calls and max(event[1] for event in staging_calls) <= http_start + tolerance,
+                "Preparation and staging SFTP operations must precede public HTTPS verification")
+
+
 def sample(ssh, base, target, before, after, commit, scenario, size, number, backup):
     root = ssh.home / deploy.DOCUMENT_ROOT
     if root.exists():
@@ -1183,6 +1543,7 @@ def sample(ssh, base, target, before, after, commit, scenario, size, number, bac
         else:
             outcome["verified_release"] = verify_release(root, after, before, target_commit, records)
     verify_publication_evidence(outcome)
+    verify_sample_operation_timings(outcome)
     outcome["verified"] = True
     shutil.rmtree(saved)
     backup.with_suffix(".zip").unlink()
@@ -1276,8 +1637,9 @@ def environment():
     build_image = Path("build-env/image.lock").read_text().strip()
     require(os.environ.get("BENCHMARK_BUILD_ENV_IMAGE") == build_image,
             "Container base image identity differs from the reference image lock")
-    code = [Path(__file__), Path(deploy.__file__), Path(integrity.__file__), Path(stylesheet.__file__),
+    code = [Path(__file__), Path(deploy.__file__), Path(integrity.__file__), Path(github_api_transport.__file__), Path(stylesheet.__file__),
             Path(require.__code__.co_filename)]
+    require({path.name for path in code} == set(CODE_FILES), "Worker code identity inventory differs from launcher")
     return {"platform": platform.platform(), "machine": platform.machine(), "python": platform.python_version(),
             "source_only_python": source_only_python(),
             "paramiko": paramiko.__version__, "openssh": subprocess.run(
