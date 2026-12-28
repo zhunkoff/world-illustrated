@@ -5,6 +5,7 @@ FROM ${BUILD_ENV_IMAGE}
 
 WORKDIR /work
 COPY justfile ./
+COPY build-env/image.lock build-env/image.lock
 COPY scripts/ scripts/
 COPY site/ site/
 COPY latex/ latex/
