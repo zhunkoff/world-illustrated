@@ -103,6 +103,33 @@ download, backup verification and restoration. It reports counts in the reverse
 direction, from the intended release to the previous one. The independent daily
 audit performs full public content verification.
 
+## Deployment performance benchmark
+
+The [performance report](benchmarks/deployment-performance.md) records the
+production baseline, isolated OpenSSH experiments, scaling results and the
+remaining production measurements for Issue #120. Follow its reproducibility
+instructions to repeat the scenarios with the CI artifact and its authenticated
+artifact and workflow-run metadata. Invoke the host launcher directly with
+`python3 -B scripts/run_deployment_benchmark.py` as shown in the report. It
+locks the result and records an incomplete run before copying the required
+code and locked build recipe into a private source-only snapshot. An isolated
+Python interpreter with an unused bytecode cache inherits the same lock and
+run identity, builds the locked Docker image and verifies the container's
+identity, read-only snapshot mount and network isolation.
+The worker uses the actual publication and recovery logic. It independently
+checks the exact fixture payloads, expected transfer sizes, collection size,
+file delta, complete scenario matrix and all parameters of the requested
+queue profile. All completed SFTP reads and writes are observed independently
+at the file-handle and protocol boundaries. Their actual paths, payloads,
+classification and bytes must match the verified delta and control files.
+The worker and host independently reconcile publication and recovery totals
+with the measured operation steps, including the local artifact handoff.
+The worker also checks the recovery backup, entire published
+inventory and retained stylesheet versions. The independent full-file and
+fixture checks run outside the measured deployment interval. The host certifies
+completion only after inspecting the exited container and verifying the worker
+result. Raw results and logs are written under `build/`.
+
 ## Stylesheet retention and cleanup
 
 Each release manifest contains the single active stylesheet of its validated
