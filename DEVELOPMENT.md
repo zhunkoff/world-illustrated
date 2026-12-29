@@ -76,6 +76,127 @@ Russian, with web pages, SVG previews and downloadable PDFs. For other material
 formats, specify the publication outputs in the issue and extend the site and
 build when necessary.
 
+## Website analytics (Yandex Metrica)
+
+The production [Metrica counter 116318392](https://metrika.yandex.ru/overview?id=116318392)
+(`The World, Illustrated`) was created for `world-illustrated.com` on 2026-12-29.
+In [counter settings](https://metrika.yandex.ru/settings?tab=common&id=116318392),
+receive data only from the specified address, exclude subdomains, and keep
+Webvisor, automatic goals, e-commerce, content analytics and Tag Manager off.
+The counter uses the Moscow time zone (UTC+3) and RUB with no revenue tracking.
+
+`scripts/site.py` adds the counter to the shared page template for both catalogs
+and every localized guide. A normal document load initializes it once with
+`trackLinks` and `accurateTrackBounce` enabled and Webvisor and clickmap disabled.
+The root language redirect has no counter; the destination catalog records the
+pageview. The root script forwards the original query and fragment to `/en/`,
+including campaign parameters. When the browser supplies an HTTP(S) referrer,
+it also forwards the referring origin in Metrica's `utm_referrer` parameter,
+preserving an explicitly supplied value and omitting the referrer's path and
+query. The redirect page sets `no-referrer` so the intermediate site URL is
+not reported as the source, including for direct visits. The existing meta
+refresh and visible link remain a fallback when JavaScript is unavailable.
+See [Metrica's traffic-source tags](https://yandex.com/support/metrica/en/general/source-tags#utm_referrer).
+
+Alternate-base-path builds omit the tag entirely. The root-path build checks
+the actual HTTPS origin and the page's localized path (including its explicit
+`index.html` form) before loading Metrica's asynchronous library. Serving the
+same artifact locally, on another host, or under a different path cannot start
+the counter. There is no unconditional `noscript` pixel; traffic with
+JavaScript disabled or tracking blocked will be absent from these reports.
+The existing build and manual production deployment continue to use the same
+validated artifact and require no analytics credentials.
+
+### Report definitions
+
+Use the standard reports for the same date range and attribution model.
+
+| Report | Dimensions and metrics |
+| --- | --- |
+| [Overview](https://metrika.yandex.ru/overview?id=116318392) and Attendance | Visitors, visits, pageviews |
+| Sources → Sources, summary | Traffic source; visitors, visits, pageviews |
+| Audience → Geography | Country; visitors, visits, pageviews |
+| Technologies → Devices | Device type; visitors, visits, pageviews |
+| Content → Popular | Page URL; pageviews, grouped by localized guide URL |
+| Content → Event parameters | `material_page` → section → guide → language; number of events |
+| Content → File downloads | File URL; download attempts, visitors who attempted a download |
+
+Apply the saved visit segments to the standard reports for the English and
+Russian versions. Both were created and read back on 2026-12-29 in the
+[counter's segment list](https://metrika.yandex.ru/segments?id=116318392).
+The settings use Behavior → Pageview → Page URL, with the full URL wildcard
+pattern covering the catalog and all material pages in the corresponding language.
+
+| Segment | Full URL pattern | Segment ID |
+| --- | --- | --- |
+| [English](https://metrika.yandex.ru/stat/sources?id=116318392&segmentId=1008208983) | `https://world-illustrated.com/en/*` | `1008208983` |
+| [Russian](https://metrika.yandex.ru/stat/sources?id=116318392&segmentId=1008208985) | `https://world-illustrated.com/ru/*` | `1008208985` |
+
+A language segment includes visits with at least one matching page; visits and
+visitors can occur in both segments after language switching. The session
+metrics can include activity on the other language version. For exact localized
+pageview counts, use the Popular report and the matching page URL rows.
+
+The initial `init` command sends one hierarchy of page parameters for each
+material load. For example, `{"material_page":{"human-health":{"abo-rhd-blood-groups":"en"}}}`
+represents section `human-health`, guide `abo-rhd-blood-groups`, and language `en`.
+The section is taken from `guide.toml`, using the corresponding section
+identifier, or `uncategorized` when absent. The guide identifier is its material
+directory name. Both language versions use the same section and guide IDs.
+Catalog loads send `{"catalog_page":"en"}` or `{"catalog_page":"ru"}`.
+In Event parameters, expand `material_page` and compare the number of events
+at the section, guide and language levels. Each matching `init` parameter is
+associated with one page load. Use the standard Popular report for pageview
+counts by URL; the session parameters report can additionally show visits
+containing the corresponding material. See the [event and session parameter
+reports](https://yandex.com/support/metrica/en/data/visit-params-reports) and
+[pageview data transmission](https://yandex.com/support/metrica/en/pro/methods).
+
+Metrica's built-in link tracking counts PDF link clicks, and the explicit
+[`addFileExtension("svg")`](https://yandex.com/support/metrica/en/objects/addfileextension)
+call enables SVG link clicks. In [File downloads](https://yandex.com/support/metrica/en/content/file-downloads),
+keep only own-site file URLs of the form
+`https://world-illustrated.com/{language}/{guide}/{guide}.{language}.{pdf|svg}`
+and compare PDF and SVG separately. The URL identifies the target guide and
+language. An `<img>` SVG preview is a resource load, while a click on the
+standalone SVG link is a file action. The values measure clicks or download
+attempts; direct file requests and successful completed transfers require a
+future server-log analysis. Avoid summing distinct visitors across file rows.
+
+### Verification
+
+- Build and run `just check` for `/` and `/preview`. The validator checks the
+  single expected counter configuration and page parameters on each root-path
+  localized page and verifies their absence on the redirect and preview pages.
+  Run `just check-javascript` on the host with Node.js 22 or later against the
+  generated `dist/` (use `BASE_PATH=/preview just check-javascript` for the
+  alternate build). These tests execute the generated redirect and tracking
+  scripts with mocked browser APIs and no network, independently of the Python
+  generator and validator. CI runs the JavaScript checks on the root artifact
+  before uploading it. Verify the local site in a browser with the Network
+  panel open: no requests to `mc.yandex.ru` should occur when opening either
+  language or its files. Follow tagged and untagged links from another local
+  origin to `/` and confirm the catalog retains the original campaign tags
+  and referring origin, and the HTTP referrer is empty.
+- After approved production deployment, open both catalog pages and a guide in
+  each language in a browser without tracker blockers. Use a fresh private
+  window and open the page with `?_ym_debug=2`; check the correct counter,
+  one PageView per document load and the material parameters in the
+  [Metrica debugger](https://yandex.com/support/metrica/en/general/debugger).
+  Open `/` and confirm only the destination catalog sends a pageview. Test a
+  tagged entry via `/`, a referral from another site and a direct entry, and
+  verify the corresponding source in the reports. Switch languages and
+  navigate back to the catalog, checking links, layout and SEO.
+- On each localized guide, inspect the SVG preview and confirm no File event
+  occurs. Click Download PDF and Open SVG once each, returning to the guide as
+  necessary. Confirm one File event for each click and the expected localized
+  target URL; check both language versions. Allow time for report processing.
+- Verify the observed pageviews, hierarchy of parameters and distinct file
+  URLs in the reports, then apply the two saved language segments and verify
+  the standard reports. Record the deployment reference, counter ID, test time,
+  tested URLs, observed counts and report evidence in Issue #108. See
+  [checking the tag](https://yandex.com/support/metrica/en/general/check-counter).
+
 ## Reproducible site artifacts
 
 Identical source inputs, reference build environment and base path produce the

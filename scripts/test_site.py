@@ -3,7 +3,9 @@
 from base64 import b64encode
 from dataclasses import replace
 from hashlib import sha256, sha384, sha512
+import json
 from pathlib import Path
+import re
 import struct
 import tempfile
 import unittest
@@ -262,6 +264,46 @@ class SeoValidationTests(unittest.TestCase):
                     self.validate_html("en", self.guide, self.html("en", self.guide))
 
 
+class MetricaTests(unittest.TestCase):
+    def test_localized_catalogs_and_guides_use_metadata(self):
+        guides = site.read_guides()
+        # Exercise the uncategorized fallback even if every published guide has a section.
+        guides.append(replace(guides[0], section=None))
+        for language in site.LANGUAGES:
+            for guide in (None, *guides):
+                with self.subTest(language=language, guide=guide and guide.slug):
+                    html = site.page("", language, "", guide, stylesheet="/assets/site.css")
+                    links = site.PageLinks(html, Path("index.html"))
+                    self.assertEqual(len(links.metrica_scripts), 1)
+                    attributes, script = links.metrica_scripts[0]
+                    self.assertEqual(attributes, {"id": "yandex-metrica"})
+                    settings = json.loads(re.search(r'window\.ym\(116318392, "init", (.*)\);', script)[1])
+                    expected = {"catalog_page": language}
+                    if guide:
+                        section = guide.section.slug if guide.section else "uncategorized"
+                        expected = {"material_page": {section: {guide.slug: language}}}
+                    self.assertEqual(settings["params"], expected)
+                    self.assertFalse(settings["webvisor"])
+                    self.assertTrue(settings["trackLinks"])
+                    self.assertIn('window.ym(116318392, "addFileExtension", "svg");', script)
+                    self.assertIn(f'const route = "/{site.page_route(language, guide)}";', script)
+                    self.assertNotIn('"hit"', script)
+                    self.assertNotIn('"file"', script)
+                    self.assertFalse(links.metrica_fallback)
+                    preview = site.page("", language, "/preview", guide, stylesheet="/preview/assets/site.css")
+                    self.assertNotIn("mc.yandex.ru", preview)
+
+    def test_root_redirect_has_no_counter(self):
+        for base in ("", "/preview"):
+            html = site.page("", "en", base, stylesheet=f"{base}/assets/site.css", redirect=f"{base}/en/")
+            self.assertNotIn("mc.yandex.ru", html)
+            self.assertNotIn("yandex-metrica", html)
+            links = site.PageLinks(html, Path("index.html"))
+            self.assertEqual(links.referrer_policies, ["no-referrer"])
+            self.assertEqual(len(links.redirect_scripts), 1)
+            self.assertEqual(links.refreshes, [f"0; url={base}/en/"])
+
+
 class StylesheetTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -314,6 +356,47 @@ class StylesheetTests(unittest.TestCase):
                 self.assertEqual(first.keys(), second.keys())
                 for path in first:
                     self.assertNotEqual(first[path], second[path])
+
+    def test_validation_rejects_missing_duplicate_or_unconditional_analytics(self):
+        self.build_site("", b"body { color: black; }")
+        path = self.output / "en/index.html"
+        html = path.read_text(encoding="utf-8")
+        tag = re.search(r'<script id="yandex-metrica">.*?</script>', html, re.DOTALL)[0]
+        for replacement in (
+            "", tag + tag, tag.replace('location.origin !==', 'location.origin ==='),
+            tag.replace('"webvisor": false', '"webvisor": true'),
+            tag + '<noscript><img src="https://mc.yandex.ru/watch/116318392" alt=""></noscript>',
+        ):
+            with self.subTest(replacement=replacement[:80]):
+                path.write_text(html.replace(tag, replacement), encoding="utf-8")
+                with patch.object(site, "check_artwork"):
+                    with self.assertRaisesRegex(ValueError, "Yandex Metrica integration"):
+                        site.validate(self.output, self.guides, "")
+        path.write_text(html, encoding="utf-8")
+        self.build_site("/preview", b"body { color: black; }")
+        html = path.read_text(encoding="utf-8")
+        path.write_text(html.replace("</head>", tag + "</head>"), encoding="utf-8")
+        with patch.object(site, "check_artwork"):
+            with self.assertRaisesRegex(ValueError, "Yandex Metrica integration"):
+                site.validate(self.output, self.guides, "/preview")
+
+    def test_validation_rejects_missing_redirect_attribution(self):
+        for base in ("", "/preview"):
+            self.build_site(base, b"body { color: black; }")
+            path = self.output / "index.html"
+            html = path.read_text(encoding="utf-8")
+            tag = re.search(r'<script id="catalog-redirect">.*?</script>', html, re.DOTALL)[0]
+            for broken in (
+                html.replace(tag, ""),
+                html.replace('content="no-referrer"', 'content="origin"'),
+                html.replace('target.search = location.search;', ''),
+            ):
+                with self.subTest(base=base, html=broken[:400]):
+                    path.write_text(broken, encoding="utf-8")
+                    with patch.object(site, "check_artwork"):
+                        with self.assertRaisesRegex(ValueError, "catalog redirect attribution"):
+                            site.validate(self.output, self.guides, base)
+            path.write_text(html, encoding="utf-8")
 
     def test_validation_requires_actual_versioned_stylesheet_link(self):
         css = b"body { color: black; }"

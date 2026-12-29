@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 import fcntl
 from hashlib import sha256, sha384, sha512
 from html import escape
+import json
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 PUBLIC_SITE_URL = "https://world-illustrated.com/"
+METRICA_COUNTER_ID = 116318392
 HTML_WHITESPACE = " \t\n\r\f"
 SITEMAP_NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 CC_BY_URL = "https://creativecommons.org/licenses/by/4.0/"
@@ -309,6 +311,68 @@ def read_guides() -> list[Guide]:
     return guides
 
 
+def redirect_script(redirect: str) -> str:
+    # The root is deliberately untracked. Pass the original campaign tags and
+    # referring origin to Metrica on the first real pageview of the catalog.
+    return f"""
+    (() => {{
+      const target = new URL({json.dumps(redirect)}, location.href);
+      target.search = location.search;
+      target.hash = location.hash;
+      if (document.referrer && !target.searchParams.has("utm_referrer")) {{
+        const source = new URL(document.referrer);
+        if (source.protocol === "https:" || source.protocol === "http:") {{
+          target.searchParams.set("utm_referrer", source.origin);
+        }}
+      }}
+      location.replace(target.href);
+    }})();
+  """
+
+
+def metrica_script(language: str, base: str, guide: Guide | None, *, redirect: bool) -> str:
+    if base or redirect:
+        return ""
+
+    origin = PUBLIC_SITE_URL.rstrip("/")
+    route = "/" + page_route(language, guide)
+    if guide is None:
+        params = {"catalog_page": language}
+    else:
+        section = guide.section.slug if guide.section else "uncategorized"
+        params = {"material_page": {section: {guide.slug: language}}}
+    settings = {
+        "ssr": True,
+        "webvisor": False,
+        "clickmap": False,
+        "trackLinks": True,
+        "accurateTrackBounce": True,
+        "params": params,
+    }
+    # The origin and route check runs before loading any external resource.
+    # A root-path artifact is also used for local previews and might be served
+    # under an alternate path on the production host.
+    return f"""
+    (() => {{
+      const route = {json.dumps(route)};
+      if (location.origin !== {json.dumps(origin)} ||
+          (location.pathname !== route && location.pathname !== route + "index.html")) {{
+        return;
+      }}
+      window.ym = window.ym || function () {{
+        (window.ym.a = window.ym.a || []).push(arguments);
+      }};
+      window.ym.l = Date.now();
+      window.ym({METRICA_COUNTER_ID}, "init", {json.dumps(settings)});
+      window.ym({METRICA_COUNTER_ID}, "addFileExtension", "svg");
+      const script = document.createElement("script");
+      script.async = true;
+      script.src = "https://mc.yandex.ru/metrika/tag.js?id={METRICA_COUNTER_ID}";
+      document.head.appendChild(script);
+    }})();
+  """
+
+
 def page(
     body: str, language: str, base: str, guide: Guide | None = None,
     *, stylesheet: str, redirect: str | None = None,
@@ -318,7 +382,17 @@ def page(
     other = "ru" if language == "en" else "en"
     other_path = page_route(other, guide)
     metadata = page_metadata(language, guide)
-    refresh = f'  <meta http-equiv="refresh" content="0; url={redirect}">\n' if redirect else ""
+    refresh = ""
+    if redirect:
+        refresh = (
+            # Prevent the intermediate redirect URL from becoming the referrer
+            # of the catalog, including when the original visit was direct.
+            '  <meta name="referrer" content="no-referrer">\n'
+            f'  <script id="catalog-redirect">{redirect_script(redirect)}</script>\n'
+            f'  <meta http-equiv="refresh" content="0; url={redirect}">\n'
+        )
+    analytics = metrica_script(language, base, guide, redirect=redirect is not None)
+    analytics_tag = f'  <script id="yandex-metrica">{analytics}</script>\n' if analytics else ""
     return f"""<!doctype html>
 <html lang="{language}" prefix="og: https://ogp.me/ns#">
 <head>
@@ -327,7 +401,7 @@ def page(
 {refresh}  <title>{escape(metadata.title)}</title>
 {seo_head(metadata, redirect=redirect is not None)}
   <link rel="stylesheet" href="{stylesheet}">
-</head>
+{analytics_tag}</head>
 <body>
   <header class="site-header frame">
     <a class="brand" href="{base}/{language}/">{brand}</a>
@@ -644,6 +718,13 @@ class PageLinks:
         self.stylesheets = []
         self.conditional_stylesheets = []
         self.stylesheet_integrities = []
+        self.metrica_scripts = []
+        self.redirect_scripts = []
+        self.referrer_policies = []
+        self.metrica_fallback = any(
+            "mc.yandex.ru" in "".join(element.itertext())
+            for element in document.iter("noscript")
+        )
         self.has_base_href = False
 
         # Only metadata in the parsed document head can describe the page.
@@ -654,6 +735,8 @@ class PageLinks:
                 name = (element.get("name") or "").lower()
                 content = element.get("content")
                 property_name = element.get("property") or ""
+                if name == "referrer":
+                    self.referrer_policies.append(content)
                 if name == "description":
                     self.descriptions.append(content)
                 if property_name.startswith("og:"):
@@ -666,6 +749,13 @@ class PageLinks:
                     self.alternates.append((element.get("hreflang"), element.get("href")))
 
         for element in active_elements(document):
+            if element.tag == "script":
+                script_text = element.text or ""
+                if element.get("id") == "catalog-redirect":
+                    self.redirect_scripts.append((element.attrib, script_text))
+                if (element.get("id") == "yandex-metrica" or "mc.yandex.ru" in script_text
+                        or "mc.yandex.ru" in (element.get("src") or "")):
+                    self.metrica_scripts.append((element.attrib, script_text))
             if element.tag == "meta":
                 if (element.get("http-equiv") or "").lower() == "refresh":
                     self.refreshes.append(element.get("content"))
@@ -802,6 +892,13 @@ def check_page(
     if links.refreshes != expected_refreshes:
         raise ValueError(f"{path}: invalid meta refresh, expected {expected_refreshes}")
     check_seo(site, path, links, language, guide, redirect=redirect is not None)
+    expected_redirect_scripts = [({"id": "catalog-redirect"}, redirect_script(redirect))] if redirect else []
+    if links.redirect_scripts != expected_redirect_scripts or (redirect and links.referrer_policies != ["no-referrer"]):
+        raise ValueError(f"{path}: invalid catalog redirect attribution")
+    analytics = metrica_script(language, base, guide, redirect=redirect is not None)
+    expected_scripts = [({"id": "yandex-metrica"}, analytics)] if analytics else []
+    if links.metrica_scripts != expected_scripts or links.metrica_fallback:
+        raise ValueError(f"{path}: unexpected or missing Yandex Metrica integration")
     other = "ru" if language == "en" else "en"
     if links.language_switches != [(other, language_switch_href)]:
         raise ValueError(f"{path}: expected language switch hreflang={other} to {language_switch_href}")
