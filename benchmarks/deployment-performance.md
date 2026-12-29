@@ -648,9 +648,118 @@ The independent [production integrity audit 52361784766](https://github.com/zhun
 
 | Active production scenario | Target (s) | Observed (s) | Assessment |
 | --- | ---: | ---: | --- |
-| Repeat publication | 120 | 106 | Met in first optimized production run (14 s below target) |
+| Repeat publication | 120 | 106 / 87 | Met in both optimized production runs (14 s and 33 s below target) |
 | One changed output file | 120 | Pending | Approved production observation required |
 | Add or update one bilingual material | 300 | Pending | Approved production observation required |
 | CSS-only update at current size | 600 | Pending | Approved production observation required |
 
-The complete logs, approval and deployment-status metadata, artifact metadata, authenticated site/runtime/backup ZIPs, validated recovery plan, expected manifests and parsed `metrics.json` (SHA-256 `d484b6a37d5a3fae5a0597ab4b3ac945166aad05f81d7b6e1df57926a32c216c`) are retained locally under `build/issue-149-production.Co3UgI/`. This first optimized production repeat publication meets the two-minute active-job target while preserving the trusted release and full-file integrity checks. Repeat the production timing measurement to assess variability and measure the remaining single-file, bilingual-material and CSS-only scenarios on real approved releases. Issues #149 and #120 remain open for the outstanding production evidence.
+The complete logs, approval and deployment-status metadata, artifact metadata, authenticated site/runtime/backup ZIPs, validated recovery plan, expected manifests and parsed `metrics.json` (SHA-256 `d484b6a37d5a3fae5a0597ab4b3ac945166aad05f81d7b6e1df57926a32c216c`) are retained locally under `build/issue-149-production.Co3UgI/`. This first optimized production repeat publication met the two-minute active-job target while preserving the trusted release and full-file integrity checks. The second observation below measures variability using another commit-bound manifest publication with the same public content and deployment implementation.
+
+### Second approved repeat publication after optimization (29 December 2026)
+
+[Production run 52453225285](https://github.com/zhunkoff/world-illustrated/actions/runs/52453225285), attempt 1, successfully published the `main` commit `d3df281fe7523c66af4607915ada2ab19b9a8848` (the squash commit of PR #152, which updated this report). Its preceding production release was `e1d7a3518379fe6c4bfa2329eb9b652d1376a0c4` from run 52359039905. The verified source-tree delta between those commits was confined to this Markdown report, and the two public manifests contained the same 128 files, 15 bilingual materials and 25,157,720 bytes. The exact publication delta was zero added, zero changed, zero removed and 128 unchanged. The new commit-bound manifest changed, and the operation created a new trusted release record.
+
+[Post-merge CI 52368947506](https://github.com/zhunkoff/world-illustrated/actions/runs/52368947506) passed on this exact SHA. Its site artifact and the existing public release manifest were independently compared before dispatch to establish the zero-content-change workload. The production workflow again used the pinned reference build image `ghcr.io/zhunkoff/world-illustrated-build-env@sha256:4232074a4a1c6cdd2b9373ed898981429e41d6e7072471c6a7dd10cf25b772a9`. The production build passed 236 tests, validation of all 15 materials in both languages and all five reproducibility checks. The prepared runtime passed 126 offline tests and the authenticated package/load round trip, with Python 3.13.5, Paramiko 3.5.1 and GitHub CLI 2.46.0. All jobs ran on GitHub-hosted Ubuntu 26.04.1 LTS (`ubuntu-26.04`, runner image version `20261214.36.1`). The build ran in Azure `centralus`, the runtime job in `westus2` and the protected deploy in `eastus`. The preceding optimized deploy ran in `centralus`, and the baseline repeat ran in `westus`.
+
+#### Artifact and release verification
+
+| Artifact | ID | ZIP SHA-256 | ZIP bytes |
+| --- | ---: | --- | ---: |
+| [Validated site](https://github.com/zhunkoff/world-illustrated/actions/runs/52453225285/artifacts/18117905063) | 18117905063 | `82a3edcda451efff3d9454210fa9d1e57b4c278f8fcf64e806042a9055531d78` | 14,615,437 |
+| [Prepared deployment runtime](https://github.com/zhunkoff/world-illustrated/actions/runs/52453225285/artifacts/18117000899) | 18117000899 | `8f63fc04fdd4769dde9fa674dc6a0b25dc07b1d3b93052826df6d8aa50ce2321` | 58,498,892 |
+| [Recovery backup](https://github.com/zhunkoff/world-illustrated/actions/runs/52453225285/artifacts/18116238298) | 18116238298 | `b4e391cf2d0d4fb081baee8acac864ad4a9033bed37db071e2125ffe6610f7f6` | 17,346 |
+
+All three independently downloaded archives matched their GitHub artifact digests. The 128 site file checksums matched the authenticated CI and previous production manifests. The inner deployment archive was 58,498,728 bytes with SHA-256 `3db3c01b0a99f32dadbb7a82bc30dd2c9ebbcf78a9bde4278b1a46bb6ac0c414` and image ID `sha256:c176a5a6cdc422c9df7cf287c10a32287f7a18e4388b0ccd7cf0b19e03933b12`. Independent verification of the OCI image index, configuration, layers and attestation established the `linux/amd64` image identity, which matched the image loaded in the protected job.
+
+The recovery archive again contained only `plan.json`, `manifest-after.json` and `files/.world-illustrated-release.json` (zero public-content backup bytes, 59,085 uncompressed metadata bytes). The validated plan matched the exact run, attempt and target commit. Its prior manifest had digest `f619ac56f1c32e594c2a3265f3c6424323bf586f3a872968dc98225ea4bc6bf1`, and the intended and published manifest digest was `467f5a2542ddf9de3c719269540277af74fa9f53698a7eac5e3aea11a257fef0`. Successful release record `8922543141` binds those release operations to protected deployment `8922517701`, run 52453225285 attempt 1, the new manifest and the independently calculated plan digest `ec6570b530ebd095edbfdafa82bae6a6544e13b503772ecf16bd78f19f4d2cae`.
+
+#### Repeated production timing comparison
+
+The workflow started at 05:01:47 UTC. The parallel runtime job completed at 05:02:41 and the site build at 05:14:51. The protected deployment entered `waiting` at 05:14:53, `queued` after approval at 05:15:35 and `in_progress` at 05:15:41. The [approved deploy job](https://github.com/zhunkoff/world-illustrated/actions/runs/52453225285/job/162269678741) started at 05:15:40 and completed successfully at 05:17:07. The approval history confirms the required approval for `production`.
+
+| Workflow timing | Baseline repeat | First optimized repeat | Second optimized repeat |
+| --- | ---: | ---: | ---: |
+| Build and check job (s) | 702 | 785 | 776 |
+| Separate runtime preparation (parallel, s) | — | 49 | 46 |
+| Waiting for approval (s) | 11 | 17 | 42 |
+| Runner queue after approval (s) | 11 | 5 | 6 |
+| Site artifact download (s) | 2 | 2 | 1 |
+| Runtime artifact download (s) | — | 2 | 1 |
+| Runtime authentication/load (s) | — | 4 | 3 |
+| Paramiko installation (s) | 15 | — | — |
+| Active deployment job (s) | 148 | 106 | 87 |
+| Entire workflow run | 14 min 40 s | 15 min 26 s | 15 min 20 s |
+
+Runtime preparation ran in parallel with the site build. Its image build, packaging, package/load verification, offline test and upload steps took 21 s, 1 s, 3 s, 14 s and 2 s respectively, using GitHub's whole-second step timestamps. In the approved job, the prepare step took 15 s and the publication/verification step took 61 s including their container startup overhead. The second runtime download and loading steps together took 4 s, compared with 6 s in the first optimized run and the baseline's 15 s installation step. All runtime download/load costs and artifact handoff remain inside the active-job timing boundary.
+
+| Instrumented deployment metric | Baseline repeat | First optimized repeat | Second optimized repeat |
+| --- | ---: | ---: | ---: |
+| Added / changed / removed / unchanged | 0 / 0 / 0 / 128 | 0 / 0 / 0 / 128 | 0 / 0 / 0 / 128 |
+| Preparation and backup (s) | 23.918 | 15.551 | 12.821 |
+| Staging and publication (s) | 48.860 | 36.963 | 29.652 |
+| Verification (s) | 17.770 | 12.240 | 10.063 |
+| Finalization (s) | 13.485 | 9.004 | 7.384 |
+| Other script time (s) | 16.529 | 12.947 | 11.245 |
+| Total script time (s) | 120.562 | 86.705 | 71.165 |
+| Artifact handoff (s) | 2.824 | 2.319 | 1.786 |
+| Total script and handoff time (s) | 123.386 | 89.024 | 72.951 |
+| Additional active-job overhead (s) | 24.614 | 16.976 | 14.049 |
+| SFTP client operations | 522 | 463 | 463 |
+| `lstat` calls | 246 | 214 | 214 |
+| `normalize` calls | 165 | 138 | 138 |
+| Content uploaded (B) | 0 | 0 | 0 |
+| Content downloaded (B) | 16,275 | 16,275 | 16,275 |
+| Control uploaded (B) | 15,096 | 15,096 | 15,096 |
+| Control downloaded (B) | 148,362 | 148,362 | 148,362 |
+
+The second optimized active job took **87 s**, 33 s below the 120 s target, 61 s (41.2%) below the baseline and 19 s (17.9%) below the first optimized run. The two optimized observations have a median of 96.5 s, a range of 87–106 s and a spread of 19 s. Both meet the target. Their median is 34.8% below the single 148 s baseline observation. Script and handoff time decreased from 89.024 s to 72.951 s, and additional active-job overhead from 16.976 s to 14.049 s. The operation vector by name and every content/control payload counter were identical in both optimized runs, so the 11.30% reduction in SFTP operations relative to the baseline is reproducible in production. Two observations provide an initial measure of variability and are insufficient for estimating reliable tail percentiles or guaranteeing future job duration.
+
+#### Operation timings and observed variability
+
+| Subsystem | Preparation/backup (s) | Staging/publication (s) | Verification (s) | Finalization (s) | Other (s) | Second run wall (s) | First run wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SFTP | 10.940 | 27.692 | 6.806 | 6.109 | 6.691 | 58.238 | 73.093 |
+| SSH connection/session | — | — | — | — | 3.852 | 3.852 | 3.909 |
+| GitHub API | 1.764 | 1.925 | 1.167 | 1.261 | 0.596 | 6.715 | 6.974 |
+| Public HTTPS | — | — | 2.059 | — | — | 2.059 | 2.489 |
+
+The subsystem values are summed interval unions over the commands and exclusive phases, with nested API timings and concurrent public requests counted once. Their unrounded sum is 70.863 s of the 71.165 s script duration. The largest elapsed-time difference between the two optimized publications is the 14.855 s decrease in SFTP wall time, about 78% of the 19 s active-job difference. Both runs executed the same 463 SFTP calls. The new runner's SFTP metadata calls were faster as observed from client timings.
+
+| SFTP operation | Calls (both runs) | Exceptions (second run) | First summed duration (s) | Second summed duration (s) | Second min–max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lstat` | 214 | 17 | 31.535 | 25.127 | 117.0–119.5 |
+| `normalize` | 138 | 0 | 20.335 | 16.201 | 117.0–119.7 |
+| `read` | 26 | 0 | 8.839 | 7.044 | 117.1–352.8 |
+| `open` | 32 | 0 | 4.721 | 3.760 | 117.0–120.5 |
+| `close` | 32 | 0 | 4.716 | 3.759 | 117.1–118.9 |
+| Remaining SFTP calls | 21 | 0 | 2.946 | 2.346 | — |
+
+Both runs had the same 17 handled `lstat` missing-file exceptions. In the staging phase, the 102 `lstat` calls had a median of 117.28 ms and p95 of 117.92 ms, compared with 147.60 ms and 148.36 ms in the first run. The 66 `normalize` calls had a median of 117.32 ms and p95 of 117.78 ms, compared with 147.62 ms and 148.81 ms. Combined metadata-call durations were 41.328 s, down from 51.870 s (20.3%), accounting for 71% of the second run's SFTP wall time. These client-observed durations include network transit and server/protocol response time. Neither run independently measured production RTT or goodput. The different Azure runner regions (`centralus` and `eastus`) are recorded context, and their contribution to the difference is unknown. No deployment-code change occurred between the two optimized publications.
+
+| API / HTTPS metric | First optimized repeat | Second optimized repeat |
+| --- | ---: | ---: |
+| Supervised GitHub API calls (GET / POST) | 37 (35 / 2) | 37 (35 / 2) |
+| Supervised GitHub API elapsed (s) | 6.974 | 6.715 |
+| GET deployments, 19 calls (s, summed) | 3.693 | 3.086 |
+| GET deployment status, 10 calls (s, summed) | 1.530 | 1.722 |
+| GET job, 6 calls (s, summed) | 1.113 | 1.334 |
+| POST deployments, 1 call (s) | 0.222 | 0.235 |
+| POST deployment status, 1 call (s) | 0.333 | 0.233 |
+| API connections, 2 (s, nested) | 0.109 | 0.039 |
+| SSH authentication/connection, 2 (s) | 2.645 | 2.818 |
+| SFTP session opens, 2 (s) | 1.264 | 1.034 |
+| Public HTTPS GETs | 6 | 6 |
+| Public HTTPS summed request durations (s) | 4.520 | 4.181 |
+| Public HTTPS elapsed union (s) | 2.489 | 2.059 |
+| Public HTTPS median request (s) | 0.721 | 0.778 |
+| Public HTTPS min–max request (s) | 0.666–0.940 | 0.465–0.841 |
+
+The second run recorded no GitHub API exceptions or additional attempts and no public HTTPS retries or exceptions. Its two API connects took 16.8 ms and 22.6 ms, nested within the request intervals. The HTTPS sum-minus-union difference of 2.122 s measures overlapping request time in that run. The measured timings demonstrate variability despite identical production work, and the 148 s baseline lacked this per-operation instrumentation. The measured reduction in metadata-call count and the shorter prepared-runtime setup are reproducible. The full baseline-to-optimized elapsed-time difference still cannot be attributed precisely to individual changes under differing realized network conditions. The next repeat measurement will extend the production sample, while paired controlled comparisons can improve attribution.
+
+#### Independent integrity verification and remaining measurements
+
+The independent [production integrity audit 52455273579](https://github.com/zhunkoff/world-illustrated/actions/runs/52455273579) on commit `d3df281fe7523c66af4607915ada2ab19b9a8848` reported `Production integrity: VERIFIED` for release record `8922543141` and manifest digest `467f5a2542ddf9de3c719269540277af74fa9f53698a7eac5e3aea11a257fef0`. It verified all 128 managed files with zero mismatches, downloading 25,187,142 bytes including manifest checks in 19.6 s. The audit was outside the active-job interval. Separate public HTTPS requests confirmed the exact manifest before and after the checks, the checksums of the three canonical routes and the exact active stylesheet URL, HTTP 200, `text/css` and `Cache-Control: max-age=604800`. The pending transaction and operation-lock URLs both returned HTTP 404. The observed credential assignments in the logs were masked and no private-key or token-like patterns or Python tracebacks were found. The existing upload-artifact Node.js deprecation warning was also present in this successful run.
+
+The authenticated site/runtime/backup ZIPs, validated plan, expected manifests, all four job logs, approval/deployment status metadata and parsed `metrics.json` (SHA-256 `16b1ffd487f598b8286d6786f2ab0c0f7e948d9e272646d3a4d26314ebb5152d`) are retained locally under `build/issue-149-production-repeat2.2ybjJl/`.
+
+The first additional measurement in the production plan is complete. There are now two successful optimized repeat observations within 120 s. A further documented repeat publication will provide a third observation with a new commit-bound manifest and an unchanged public inventory. The single-file, bilingual-material and CSS-only targets still require separately approved real production measurements. Issues #149 and #120 remain open for those measurements and the remaining comparative attribution work.
