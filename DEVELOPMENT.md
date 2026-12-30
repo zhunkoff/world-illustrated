@@ -40,8 +40,13 @@ The site and downloads go to `dist/`. The default base path is `/` for hosting
 at [world-illustrated.com](https://world-illustrated.com/). Publish the contents
 of `dist/` in the web server's document root. Opening `/` redirects to the
 English catalog at `/en/`. The Russian catalog is at `/ru/`. Catalog headings link
-to the corresponding localized section pages. The check command verifies the
-root redirect, local links, section pages and icons, both versions of each guide, the SVGs,
+to the corresponding localized section pages. Every localized page has a shared
+header with a disclosure listing the published sections in localized alphabetical
+order, with Other guides last, and a link to the equivalent page in the other
+language. Section and material pages have linked breadcrumbs. The shared footer
+contains author and license attribution and is the place to add links to published
+service pages. The check command verifies the root redirect, local links, header,
+section menu, breadcrumbs, section pages and icons, both versions of each guide, the SVGs,
 the one-page A4 PDFs, and the SEO metadata and crawl files.
 Every HTML page links to `assets/site.<sha256>.css` under its configured base
 path, where the filename contains the full SHA-256 of the emitted CSS bytes.
@@ -174,8 +179,8 @@ future server-log analysis. Avoid summing distinct visitors across file rows.
   localized page and verifies their absence on the redirect and preview pages.
   Run `just check-javascript` on the host with Node.js 22 or later against the
   generated `dist/` (use `BASE_PATH=/preview just check-javascript` for the
-  alternate build). These tests execute the generated redirect and tracking
-  scripts with mocked browser APIs and no network, independently of the Python
+  alternate build). These tests execute the generated section menu, redirect and
+  tracking scripts with mocked browser APIs and no network, independently of the Python
   generator and validator. CI runs the JavaScript checks on the root artifact
   before uploading it. Verify the local site in a browser with the Network
   panel open: no requests to `mc.yandex.ru` should occur when opening either

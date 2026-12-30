@@ -14,6 +14,7 @@ body {
   margin: 0;
   background: var(--paper);
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 
 a {
@@ -21,7 +22,7 @@ a {
   text-underline-offset: 0.2em;
 }
 
-a:focus-visible {
+a:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 4px;
 }
@@ -33,10 +34,11 @@ a:focus-visible {
 
 .site-header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
   gap: 1rem;
-  padding-block: 1.25rem;
+  padding-block: 1rem;
   border-bottom: 1px solid var(--rule);
 }
 
@@ -46,9 +48,119 @@ a:focus-visible {
   font-size: 1.3rem;
   font-weight: bold;
   text-decoration: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.header-navigation {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: clamp(0.75rem, 2vw, 1.5rem);
+  max-width: 100%;
+  margin-inline-start: auto;
+}
+
+.section-navigation, .language-switcher { min-width: 0; max-width: 100%; }
+
+.section-menu summary {
+  min-height: 2.75rem;
+  padding: 0.55rem min(0.8rem, 4vw);
+  border: 1px solid var(--rule);
+  color: var(--accent);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.section-menu summary:hover, .section-menu[open] summary {
+  border-color: var(--accent);
+  background: #e8f3ec;
+}
+
+.section-menu ul {
+  position: absolute;
+  z-index: 1;
+  top: 100%;
+  right: 0;
+  width: min(22rem, calc(100vw - 2.5rem));
+  max-height: min(26rem, 65vh);
+  max-height: min(26rem, 65dvh);
+  overflow-y: auto;
+  margin: 0.35rem 0 0;
+  padding: 0.4rem;
+  list-style: none;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+  box-shadow: 0 0.5rem 1.25rem #18312f26;
+}
+
+.section-menu a {
+  display: block;
+  min-height: 2.75rem;
+  padding: 0.55rem min(0.75rem, 4vw);
+  border-left: 3px solid transparent;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.section-menu a:hover, .section-menu a:focus-visible { background: #e8f3ec; }
+.section-menu a:focus-visible { outline-offset: -2px; }
+
+.section-menu a[aria-current] {
+  border-left-color: var(--accent);
+  background: #dcece3;
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.language-switcher a {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  overflow-wrap: anywhere;
 }
 
 main { padding-block: clamp(2.5rem, 6vw, 5rem); }
+main:has(> .breadcrumbs) { padding-top: clamp(1.25rem, 3vw, 2rem); }
+
+.breadcrumbs {
+  margin-bottom: clamp(1.5rem, 4vw, 3rem);
+  font-size: 0.9rem;
+}
+
+.breadcrumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.6rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.breadcrumbs li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.breadcrumbs li + li::before {
+  content: "";
+  flex: none;
+  width: 0.4em;
+  height: 0.4em;
+  border-top: 1px solid var(--accent);
+  border-right: 1px solid var(--accent);
+  transform: rotate(45deg) translateY(-0.15em);
+}
+
+.breadcrumbs [aria-current="page"] { font-weight: 600; }
+
 
 h1, h2, h3 {
   font-family: var(--serif);
@@ -74,6 +186,7 @@ p { margin: 0; }
 
 .guide-list {
   display: grid;
+  container-type: inline-size;
   gap: 1rem;
   max-width: 46rem;
   padding: 0;
@@ -128,6 +241,7 @@ p { margin: 0; }
 
 .section-guide-list {
   display: grid;
+  container-type: inline-size;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
   padding: 0;
@@ -200,11 +314,6 @@ p { margin: 0; }
   margin: 0;
 }
 
-.back {
-  display: inline-block;
-  margin-bottom: 1rem;
-}
-
 .guide-intro p {
   max-width: 42ch;
   font-size: 1.125rem;
@@ -253,6 +362,19 @@ p { margin: 0; }
 
 @media (max-width: 48rem) {
   .section-guide-list { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 36rem) {
+  .site-header { flex-direction: column; align-items: stretch; gap: 0.5rem; }
+  .header-navigation { justify-content: space-between; margin-inline-start: 0; }
+  .language-switcher { margin-inline-start: auto; }
+  .section-menu ul { left: 0; right: auto; }
+}
+
+/* Let cards reflow when enlarged text leaves too little room for two columns. */
+@container (max-width: 17rem) {
+  .guide-card, .section-guide-card { grid-template-columns: minmax(0, 1fr); }
+  .guide-card img, .section-guide-card img { width: min(100%, 9rem); }
 }
 
 @media (max-width: 25rem) {
