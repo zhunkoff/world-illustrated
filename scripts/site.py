@@ -49,6 +49,9 @@ LANGUAGES = {
         "name": "English",
         "brand": "The World, Illustrated",
         "switcher": "Language",
+        "sections": "Sections",
+        "home": "Home",
+        "breadcrumbs": "Breadcrumbs",
         "catalog": "Guides",
         "catalog_description": "Explore illustrated guides across disciplines, with online infographics and printable A4 PDFs in English.",
         "catalog_preview_alt": "Examples of illustrated guides from The World, Illustrated",
@@ -64,6 +67,9 @@ LANGUAGES = {
         "name": "Русский",
         "brand": "Мир в иллюстрациях",
         "switcher": "Язык",
+        "sections": "Разделы",
+        "home": "Главная",
+        "breadcrumbs": "Хлебные крошки",
         "catalog": "Справочники",
         "catalog_description": "Визуальные справочники по разным областям знаний: инфографика для просмотра онлайн и PDF формата A4 для печати на русском языке.",
         "catalog_preview_alt": "Примеры справочников проекта «Мир в иллюстрациях»",
@@ -356,6 +362,19 @@ def published_sections(guides: list[Guide]) -> list[tuple[Section, list[Guide]]]
     return list(groups.values())
 
 
+def section_sort_key(section: Section, language: str) -> tuple[bool, tuple[str, str]]:
+    return section.slug == OTHER_SECTION, title_key(language, section.names[language], section.slug)
+
+
+def current_section(target: Guide | Section | None, sections: list[Section]) -> Section | None:
+    if target is None:
+        return None
+    if isinstance(target, Section):
+        return target
+    slug = target.section.slug if target.section else OTHER_SECTION
+    return next(section for section in sections if section.slug == slug)
+
+
 def sorted_section_guides(guides: list[Guide], language: str) -> list[Guide]:
     return sorted(guides, key=lambda guide: title_key(language, guide.text[language]["title"], guide.slug))
 
@@ -425,9 +444,79 @@ def metrica_script(language: str, base: str, target: Guide | Section | None, *, 
   """
 
 
+def section_menu_script() -> str:
+    return """
+    (() => {
+      const menu = document.querySelector(".section-menu");
+      const summary = menu.querySelector("summary");
+      const dismissOutside = event => {
+        if (!menu.contains(event.target)) menu.open = false;
+      };
+      document.addEventListener("click", dismissOutside);
+      document.addEventListener("focusin", dismissOutside);
+      menu.addEventListener("keydown", event => {
+        if (event.key === "Escape" && menu.open) {
+          event.preventDefault();
+          menu.open = false;
+          summary.focus();
+        }
+      });
+    })();
+  """
+
+
+def section_menu(language: str, base: str, sections: list[Section], target: Guide | Section | None) -> str:
+    label = LANGUAGES[language]["sections"]
+    active = current_section(target, sections)
+    items = []
+    for section in sorted(sections, key=lambda section: section_sort_key(section, language)):
+        current = ""
+        if active and active.slug == section.slug:
+            current = ' aria-current="page"' if isinstance(target, Section) else ' aria-current="location"'
+        items.append(f'          <li><a href="{base}/{section.route(language)}"{current}>'
+                     f'{escape(section.names[language])}</a></li>')
+    listing = "\n".join(items)
+    return f"""    <nav class="section-navigation" aria-label="{label}">
+      <details class="section-menu">
+        <summary>{label}</summary>
+        <ul>
+{listing}
+        </ul>
+      </details>
+    </nav>"""
+
+
+def breadcrumb_trail(language: str, sections: list[Section], target: Guide | Section) -> list[tuple[str, str | None]]:
+    trail: list[tuple[str, str | None]] = [(LANGUAGES[language]["home"], page_route(language))]
+    section = current_section(target, sections)
+    if isinstance(target, Guide):
+        trail.append((section.names[language], section.route(language)))
+    trail.append((page_copy(language, target)["title"], None))
+    return trail
+
+
+def breadcrumbs(language: str, base: str, sections: list[Section], target: Guide | Section | None) -> str:
+    if target is None:
+        return ""
+    items = []
+    for title, route in breadcrumb_trail(language, sections, target):
+        if route is None:
+            item = f'<span aria-current="page">{escape(title)}</span>'
+        else:
+            item = f'<a href="{base}/{route}">{escape(title)}</a>'
+        items.append(f"        <li>{item}</li>")
+    listing = "\n".join(items)
+    return f"""    <nav class="breadcrumbs" aria-label="{LANGUAGES[language]['breadcrumbs']}">
+      <ol>
+{listing}
+      </ol>
+    </nav>
+"""
+
+
 def page(
     body: str, language: str, base: str, target: Guide | Section | None = None,
-    *, stylesheet: str, redirect: str | None = None,
+    *, stylesheet: str, sections: list[Section], redirect: str | None = None,
 ) -> str:
     labels = LANGUAGES[language]
     brand = escape(labels["brand"])
@@ -457,28 +546,31 @@ def page(
 <body>
   <header class="site-header frame">
     <a class="brand" href="{base}/{language}/">{brand}</a>
-    <nav aria-label="{labels["switcher"]}">
-      <a href="{base}/{other_path}" lang="{other}" hreflang="{other}">{LANGUAGES[other]["name"]}</a>
-    </nav>
+    <div class="header-navigation">
+{section_menu(language, base, sections, target)}
+      <nav class="language-switcher" aria-label="{labels["switcher"]}">
+        <a href="{base}/{other_path}" lang="{other}" hreflang="{other}">{LANGUAGES[other]["name"]}</a>
+      </nav>
+    </div>
   </header>
+  <script id="section-menu-behavior">{section_menu_script()}</script>
   <main class="frame">
-{body}
+{breadcrumbs(language, base, sections, target)}{body}
   </main>
   <footer class="site-footer frame">
-    Sergey Zhunkov · {labels["license_scope"]} <a rel="license" href="{CC_BY_URL}">CC BY 4.0</a>.
+    <p>Sergey Zhunkov · {labels["license_scope"]} <a rel="license" href="{CC_BY_URL}">CC BY 4.0</a>.</p>
   </footer>
 </body>
 </html>
 """
 
 
-def catalog_page(guides: list[Guide], language: str, base: str, *, stylesheet: str) -> str:
+def catalog_page(groups: list[tuple[Section, list[Guide]]], language: str, base: str, *, stylesheet: str) -> str:
     labels = LANGUAGES[language]
     title = labels["catalog"]
     listings = []
     for section, members in sorted(
-        published_sections(guides),
-        key=lambda item: (item[0].slug == OTHER_SECTION, item[0].names[language].casefold(), item[0].slug),
+        groups, key=lambda item: section_sort_key(item[0], language),
     ):
         slug = "uncategorized" if section.slug == OTHER_SECTION else f"section-{section.slug}"
         name = section.names[language]
@@ -504,13 +596,12 @@ def catalog_page(guides: list[Guide], language: str, base: str, *, stylesheet: s
     catalog = "\n".join(listings)
     body = f"""    <h1>{title}</h1>
 {catalog}"""
-    return page(body, language, base, stylesheet=stylesheet)
+    return page(body, language, base, stylesheet=stylesheet, sections=[section for section, _ in groups])
 
 
 def section_page(
-    section: Section, guides: list[Guide], language: str, base: str, *, stylesheet: str,
+    section: Section, guides: list[Guide], language: str, base: str, *, stylesheet: str, sections: list[Section],
 ) -> str:
-    labels = LANGUAGES[language]
     cards = []
     for guide in sorted_section_guides(guides, language):
         copy = guide.text[language]
@@ -526,8 +617,7 @@ def section_page(
         </a>
       </li>""")
     listing = "\n".join(cards)
-    body = f"""    <a class="back" href="{base}/{language}/">{labels["catalog"]}</a>
-    <div class="section-intro">
+    body = f"""    <div class="section-intro">
       <img class="section-icon" src="{base}/{section.icon_route}" width="88" height="88" alt="">
       <div>
         <h1>{escape(section.names[language])}</h1>
@@ -538,11 +628,11 @@ def section_page(
     <ul class="section-guide-list">
 {listing}
     </ul>"""
-    return page(body, language, base, section, stylesheet=stylesheet)
+    return page(body, language, base, section, stylesheet=stylesheet, sections=sections)
 
 
 def guide_page(
-    guide: Guide, language: str, base: str, related: Guide | None = None, *, stylesheet: str,
+    guide: Guide, language: str, base: str, related: Guide | None = None, *, stylesheet: str, sections: list[Section],
 ) -> str:
     labels = LANGUAGES[language]
     copy = guide.text[language]
@@ -563,7 +653,6 @@ def guide_page(
     guide_class = "guide guide-landscape" if guide.landscape else "guide"
     body = f"""    <article class="{guide_class}">
       <div class="guide-intro">
-        <a class="back" href="{base}/{language}/">{labels["catalog"]}</a>
         <h1>{escape(copy["title"])}</h1>
         <p>{escape(copy["description"])}</p>
         <div class="actions">
@@ -581,7 +670,7 @@ def guide_page(
         </ul>{related_html}
       </div>
     </article>"""
-    return page(body, language, base, guide, stylesheet=stylesheet)
+    return page(body, language, base, guide, stylesheet=stylesheet, sections=sections)
 
 
 def command(args: list[str], **kwargs) -> str:
@@ -756,7 +845,8 @@ def write_crawl_files(site: Path, guides: list[Guide]) -> None:
 
 def build(guides: list[Guide], base: str) -> None:
     published_routes(guides)
-    sections = published_sections(guides)
+    groups = published_sections(guides)
+    sections = [section for section, _ in groups]
     cache = BUILD / "texmf-cache"
     cache.mkdir(exist_ok=True)
     env = os.environ | {
@@ -774,31 +864,31 @@ def build(guides: list[Guide], base: str) -> None:
         (site / css_path).write_bytes(css)
         stylesheet_href = stylesheet_url(site, base)
         (site / "assets" / "section-icons").mkdir()
-        for section, _ in sections:
+        for section in sections:
             build_section_icon(section, work, site / section.icon_route, env)
 
         for language in LANGUAGES:
             catalog = site / language / "index.html"
             catalog.parent.mkdir()
-            catalog.write_text(catalog_page(guides, language, base, stylesheet=stylesheet_href), encoding="utf-8")
+            catalog.write_text(catalog_page(groups, language, base, stylesheet=stylesheet_href), encoding="utf-8")
             for guide in guides:
                 destination = site / guide.route(language)
                 destination.mkdir()
                 build_artwork(guide, language, work, destination, env)
                 related = by_slug[guide.related] if guide.related is not None else None
-                html = guide_page(guide, language, base, related, stylesheet=stylesheet_href)
+                html = guide_page(guide, language, base, related, stylesheet=stylesheet_href, sections=sections)
                 (destination / "index.html").write_text(html, encoding="utf-8")
             build_catalog_preview(guides, language, work, catalog.parent, env)
-            for section, members in sections:
+            for section, members in groups:
                 destination = site / section.route(language)
                 destination.mkdir(parents=True)
-                html = section_page(section, members, language, base, stylesheet=stylesheet_href)
+                html = section_page(section, members, language, base, stylesheet=stylesheet_href, sections=sections)
                 (destination / "index.html").write_text(html, encoding="utf-8")
                 build_catalog_preview(members, language, work, destination, env, section=section)
         english_catalog = f"{base}/en/"
         root = page(
             f'    <p><a href="{english_catalog}">Continue to the English catalog</a></p>',
-            "en", base, stylesheet=stylesheet_href, redirect=english_catalog,
+            "en", base, stylesheet=stylesheet_href, sections=sections, redirect=english_catalog,
         )
         (site / "index.html").write_text(root, encoding="utf-8")
         write_crawl_files(site, guides)
@@ -836,7 +926,11 @@ class PageLinks:
             raise ValueError(f"{path}: invalid HTML: {error}") from error
 
         self.language = document.get("lang")
+        self.document = document
+        self.body = document.find("body")
+        self.header = document.find("body/header")
         self.main = document.find("body/main")
+        self.footer = document.find("body/footer")
         self.hrefs = set()
         self.images = set()
         self.refreshes = []
@@ -851,6 +945,7 @@ class PageLinks:
         self.stylesheet_integrities = []
         self.metrica_scripts = []
         self.redirect_scripts = []
+        self.section_menu_scripts = []
         self.referrer_policies = []
         self.metrica_fallback = any(
             "mc.yandex.ru" in "".join(element.itertext())
@@ -884,6 +979,8 @@ class PageLinks:
                 script_text = element.text or ""
                 if element.get("id") == "catalog-redirect":
                     self.redirect_scripts.append((element.attrib, script_text))
+                if element.get("id") == "section-menu-behavior":
+                    self.section_menu_scripts.append((element.attrib, script_text))
                 if (element.get("id") == "yandex-metrica" or "mc.yandex.ru" in script_text
                         or "mc.yandex.ru" in (element.get("src") or "")):
                     self.metrica_scripts.append((element.attrib, script_text))
@@ -1014,7 +1111,7 @@ def check_seo(
 
 def check_page(
     site: Path, relative_path: str, language: str, base: str, hrefs: set[str], images: set[str],
-    *, stylesheet: str, language_switch_href: str, target: Guide | Section | None = None,
+    *, stylesheet: str, language_switch_href: str, sections: list[Section], target: Guide | Section | None = None,
     redirect: str | None = None,
 ) -> PageLinks:
     path = site / relative_path
@@ -1025,6 +1122,7 @@ def check_page(
     if links.refreshes != expected_refreshes:
         raise ValueError(f"{path}: invalid meta refresh, expected {expected_refreshes}")
     check_seo(site, path, links, language, target, redirect=redirect is not None)
+    check_navigation(path, links, language, base, sections, target)
     expected_redirect_scripts = [({"id": "catalog-redirect"}, redirect_script(redirect))] if redirect else []
     if links.redirect_scripts != expected_redirect_scripts or (redirect and links.referrer_policies != ["no-referrer"]):
         raise ValueError(f"{path}: invalid catalog redirect attribution")
@@ -1183,6 +1281,111 @@ def element_text(element: ElementTree.Element | None) -> str:
     return "".join(element.itertext()) if element is not None else ""
 
 
+def check_navigation_accessibility(path: Path, *elements: ElementTree.Element) -> None:
+    for element in elements:
+        if ("hidden" in element.attrib or "inert" in element.attrib
+                or (element.get("aria-hidden") or "").strip().lower() == "true"):
+            raise ValueError(f"{path}: hidden or inert navigation element: {element.tag}")
+        if element.tag in {"a", "summary"} and (
+            element.get("tabindex", "0").strip() != "0"
+            or (element.get("aria-disabled") or "").strip().lower() == "true"
+        ):
+            raise ValueError(f"{path}: navigation element is outside normal keyboard navigation: {element.tag}")
+
+
+def check_navigation(
+    path: Path, links: PageLinks, language: str, base: str, sections: list[Section], target: Guide | Section | None,
+) -> None:
+    labels = LANGUAGES[language]
+    header = links.header
+    brand = header.find("a[@class='brand']") if header is not None else None
+    if brand is None or brand.get("href") != f"{base}/{language}/" or element_text(brand) != labels["brand"]:
+        raise ValueError(f"{path}: invalid site brand link")
+    controls = header.find("div[@class='header-navigation']")
+    disclosure = controls.find("nav[@class='section-navigation']") if controls is not None else None
+    menu = disclosure.find("details[@class='section-menu']") if disclosure is not None else None
+    if (disclosure is None or disclosure.get("aria-label") != labels["sections"] or menu is None
+            or "open" in menu.attrib or len(menu) != 2 or menu[0].tag != "summary"
+            or "aria-expanded" in menu[0].attrib or menu[0].get("role", "button") != "button"
+            or element_text(menu[0]) != labels["sections"] or menu[1].tag != "ul"):
+        raise ValueError(f"{path}: invalid section menu disclosure")
+    check_navigation_accessibility(path, links.document, links.body, header, brand, controls, disclosure,
+                                   menu, menu[0], menu[1])
+    if links.section_menu_scripts != [({"id": "section-menu-behavior"}, section_menu_script())]:
+        raise ValueError(f"{path}: unexpected or missing section menu script")
+
+    # Derive the expected section from the material metadata independently of
+    # current_section(), which supplies the generator's menu and breadcrumbs.
+    active_slug = None
+    if isinstance(target, Guide):
+        active_slug = target.section.slug if target.section else OTHER_SECTION
+    elif isinstance(target, Section):
+        active_slug = target.slug
+    expected = []
+    for section in sorted(sections, key=lambda section: section_sort_key(section, language)):
+        current = None
+        if section.slug == active_slug:
+            current = "page" if isinstance(target, Section) else "location"
+        expected.append((f"{base}/{section.route(language)}", section.names[language], current))
+    items = []
+    for item in menu[1]:
+        link = item.find("a")
+        if item.tag != "li" or len(item) != 1 or link is None:
+            raise ValueError(f"{path}: invalid section menu item")
+        check_navigation_accessibility(path, item, link)
+        items.append((link.get("href"), element_text(link), link.get("aria-current")))
+    if items != expected:
+        raise ValueError(f"{path}: invalid section menu order, links or active section")
+
+    switcher = controls.find("nav[@class='language-switcher']")
+    other = "ru" if language == "en" else "en"
+    switch = switcher.find("a") if switcher is not None else None
+    if (switcher is None or switcher.get("aria-label") != labels["switcher"] or switch is None
+            or switch.get("href") != f"{base}/{page_route(other, target)}"
+            or switch.get("lang") != other or element_text(switch) != LANGUAGES[other]["name"]):
+        raise ValueError(f"{path}: invalid localized header language switch")
+    check_navigation_accessibility(path, switcher, switch)
+
+    trails = links.main.findall("nav[@class='breadcrumbs']") if links.main is not None else []
+    if target is None:
+        if trails:
+            raise ValueError(f"{path}: unexpected breadcrumbs")
+    else:
+        if len(trails) != 1 or trails[0].get("aria-label") != labels["breadcrumbs"]:
+            raise ValueError(f"{path}: missing or invalid breadcrumb navigation")
+        listing = trails[0].find("ol")
+        # The validator derives the trail from the target and registry. A
+        # defect in breadcrumb_trail() must not validate its own wrong output.
+        expected_trail: list[tuple[str, str | None]] = [(labels["home"], f"{language}/")]
+        if isinstance(target, Guide):
+            section = next((section for section in sections if section.slug == active_slug), None)
+            if section is None:
+                raise ValueError(f"{path}: guide is missing its published section")
+            expected_trail.append((section.names[language], section.route(language)))
+            expected_trail.append((target.text[language]["title"], None))
+        else:
+            expected_trail.append((target.names[language], None))
+        if listing is None or len(listing) != len(expected_trail):
+            raise ValueError(f"{path}: invalid breadcrumb length")
+        check_navigation_accessibility(path, links.main, trails[0], listing)
+        for item, (title, route) in zip(listing, expected_trail):
+            if item.tag != "li" or len(item) != 1 or element_text(item[0]) != title:
+                raise ValueError(f"{path}: invalid breadcrumb label")
+            crumb = item[0]
+            check_navigation_accessibility(path, item, crumb)
+            if route is None:
+                if crumb.tag != "span" or crumb.get("aria-current") != "page":
+                    raise ValueError(f"{path}: missing current breadcrumb")
+            elif (crumb.tag != "a" or crumb.get("href") != f"{base}/{route}" or "aria-current" in crumb.attrib):
+                raise ValueError(f"{path}: invalid breadcrumb link")
+
+    attribution = links.footer.find("p") if links.footer is not None else None
+    license_link = attribution.find("a[@rel='license']") if attribution is not None else None
+    if (license_link is None or license_link.get("href") != CC_BY_URL
+            or element_text(attribution) != f'Sergey Zhunkov · {labels["license_scope"]} CC BY 4.0.'):
+        raise ValueError(f"{path}: invalid shared footer attribution")
+
+
 def check_section_content(
     path: Path, links: PageLinks, section: Section, guides: list[Guide], language: str, base: str,
 ) -> None:
@@ -1260,8 +1463,9 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
     missing_pages = expected_pages - actual_pages
     if missing_pages:
         raise ValueError(f"{site}: missing HTML pages: {', '.join(sorted(missing_pages))}")
-    sections = published_sections(guides)
-    for section, _ in sections:
+    groups = published_sections(guides)
+    sections = [section for section, _ in groups]
+    for section in sections:
         icon = site / section.icon_route
         if not icon.is_file() or not icon.resolve().is_relative_to(site.resolve()):
             raise ValueError(f"{icon}: missing or invalid section icon file")
@@ -1271,7 +1475,7 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
     check_page(
         site, "index.html", "en", base,
         {english_catalog, f"{base}/ru/"}, set(),
-        stylesheet=stylesheet, language_switch_href=f"{base}/ru/", redirect=english_catalog,
+        stylesheet=stylesheet, language_switch_href=f"{base}/ru/", sections=sections, redirect=english_catalog,
     )
     pages = {}
     for language in LANGUAGES:
@@ -1295,11 +1499,11 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
                 {f"{base}/{svg}"},
                 stylesheet=stylesheet,
                 language_switch_href=f"{base}/{guide.route(other)}",
-                target=guide,
+                target=guide, sections=sections,
             )
             check_artwork(site / pdf, site / svg, guide, language)
         section_headings = set()
-        for section, members in sections:
+        for section, members in groups:
             route = section.route(language)
             catalog_links.add(f"{base}/{route}")
             section_headings.add((f"{base}/{route}", section.names[language]))
@@ -1312,13 +1516,13 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
             path = f"{route}index.html"
             links = check_page(site, path, language, base, section_links, section_previews,
                                stylesheet=stylesheet, language_switch_href=f"{base}/{section.route(other)}",
-                               target=section)
+                               target=section, sections=sections)
             check_section_content(site / path, links, section, members, language, base)
             pages[public_url(route)] = links
         pages[f"{PUBLIC_SITE_URL}{language}/"] = check_page(
             site, f"{language}/index.html", language, base,
             catalog_links, catalog_previews,
-            stylesheet=stylesheet, language_switch_href=f"{base}/{other}/",
+            stylesheet=stylesheet, language_switch_href=f"{base}/{other}/", sections=sections,
         )
         catalog = pages[f"{PUBLIC_SITE_URL}{language}/"].main
         headings = ({(link.get("href"), element_text(link)) for link in catalog.findall("section/h2/a")}

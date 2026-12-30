@@ -36,8 +36,8 @@ jobs:
           trap 'docker rm -f "$container" >/dev/null' EXIT
           docker run --platform linux/amd64 --name "$container" world-illustrated-build just build check reproducibility
           docker cp "$container:/work/dist" dist
-      - name: Check generated analytics and redirect JavaScript
-        run: node --test scripts/test_metrica.js
+      - name: Check generated navigation, analytics and redirect JavaScript
+        run: node --test scripts/test_metrica.js scripts/test_navigation.js
       - name: Record validated production site checksum
         id: checksum
         run: |

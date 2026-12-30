@@ -48,7 +48,8 @@ class SeoValidationTests(unittest.TestCase):
         return self.output / site.page_route(language, guide) / "index.html"
 
     def html(self, language, guide):
-        return site.page("", language, "", guide, stylesheet="/" + stylesheet.versioned_path("a" * 64))
+        return site.page("", language, "", guide, stylesheet="/" + stylesheet.versioned_path("a" * 64),
+                         sections=[self.section])
 
     def validate_html(self, language, guide, html):
         path = self.page_path(language, guide)
@@ -76,6 +77,7 @@ class SeoValidationTests(unittest.TestCase):
         site.check_crawl_files(self.output, pages)
         self.validate_html("ru", self.guide, site.page(
             "", "ru", "/preview", self.guide, stylesheet="/preview/" + stylesheet.versioned_path("a" * 64),
+            sections=[self.section],
         ))
 
     def test_generator_regression_with_wrong_canonical(self):
@@ -273,10 +275,11 @@ class MetricaTests(unittest.TestCase):
         guides = site.read_guides()
         # Exercise the uncategorized fallback even if every published guide has a section.
         guides.append(replace(guides[0], section=None))
+        sections = [section for section, _ in site.published_sections(guides)]
         for language in site.LANGUAGES:
             for guide in (None, *guides):
                 with self.subTest(language=language, guide=guide and guide.slug):
-                    html = site.page("", language, "", guide, stylesheet="/assets/site.css")
+                    html = site.page("", language, "", guide, stylesheet="/assets/site.css", sections=sections)
                     links = site.PageLinks(html, Path("index.html"))
                     self.assertEqual(len(links.metrica_scripts), 1)
                     attributes, script = links.metrica_scripts[0]
@@ -294,12 +297,12 @@ class MetricaTests(unittest.TestCase):
                     self.assertNotIn('"hit"', script)
                     self.assertNotIn('"file"', script)
                     self.assertFalse(links.metrica_fallback)
-                    preview = site.page("", language, "/preview", guide, stylesheet="/preview/assets/site.css")
+                    preview = site.page("", language, "/preview", guide, stylesheet="/preview/assets/site.css", sections=sections)
                     self.assertNotIn("mc.yandex.ru", preview)
 
     def test_root_redirect_has_no_counter(self):
         for base in ("", "/preview"):
-            html = site.page("", "en", base, stylesheet=f"{base}/assets/site.css", redirect=f"{base}/en/")
+            html = site.page("", "en", base, stylesheet=f"{base}/assets/site.css", sections=[], redirect=f"{base}/en/")
             self.assertNotIn("mc.yandex.ru", html)
             self.assertNotIn("yandex-metrica", html)
             links = site.PageLinks(html, Path("index.html"))
@@ -310,9 +313,11 @@ class MetricaTests(unittest.TestCase):
     def test_section_analytics_use_stable_identifiers_and_localized_routes(self):
         guides = site.read_guides()
         guides.append(replace(guides[0], section=None, directory=Path("uncategorized-example")))
-        for section, members in site.published_sections(guides):
+        groups = site.published_sections(guides)
+        sections = [section for section, _ in groups]
+        for section, members in groups:
             for language in site.LANGUAGES:
-                html = site.section_page(section, members, language, "", stylesheet="/assets/site.css")
+                html = site.section_page(section, members, language, "", stylesheet="/assets/site.css", sections=sections)
                 links = site.PageLinks(html, Path("index.html"))
                 self.assertEqual(len(links.metrica_scripts), 1)
                 script = links.metrica_scripts[0][1]
@@ -321,7 +326,7 @@ class MetricaTests(unittest.TestCase):
                 self.assertEqual(settings["params"], {"section_page": {identifier: language}})
                 self.assertIn(f'const route = "/{section.route(language)}";', script)
                 preview = site.section_page(section, members, language, "/preview",
-                                            stylesheet="/preview/assets/site.css")
+                                            stylesheet="/preview/assets/site.css", sections=sections)
                 self.assertNotIn("mc.yandex.ru", preview)
 
 
@@ -384,6 +389,96 @@ class StylesheetTests(unittest.TestCase):
                 self.assertEqual(first.keys(), second.keys())
                 for path in first:
                     self.assertNotEqual(first[path], second[path])
+
+    def test_navigation_validation_on_all_page_types(self):
+        uncategorized = replace(self.guides[0], section=None)
+        self.guides[0] = uncategorized
+        categorized = next(guide for guide in self.guides if guide.section is not None)
+        self.build_site("/preview", b"body { color: black; }")
+        for language, home, other_name in (("en", "Home", "Other guides"),
+                                          ("ru", "Главная", "Другие справочники")):
+            prefix = f"/preview/{language}/"
+            section = categorized.section
+            section_href = prefix + f"sections/{section.slug}/"
+            other_href = prefix + "sections/other/"
+            cases = [
+                (self.output / language / "index.html", [], []),
+                (self.output / language / "sections/other/index.html", [(other_href, "page")],
+                 [(home, prefix), (other_name, None)]),
+                (self.output / uncategorized.route(language) / "index.html", [(other_href, "location")],
+                 [(home, prefix), (other_name, other_href), (uncategorized.text[language]["title"], None)]),
+                (self.output / language / f"sections/{section.slug}/index.html", [(section_href, "page")],
+                 [(home, prefix), (section.names[language], None)]),
+                (self.output / categorized.route(language) / "index.html", [(section_href, "location")],
+                 [(home, prefix), (section.names[language], section_href), (categorized.text[language]["title"], None)]),
+            ]
+            for path, expected_active, expected_trail in cases:
+                with self.subTest(path=path):
+                    links = site.PageLinks(path.read_text(encoding="utf-8"), path)
+                    menu = links.header.findall("div/nav/details/ul/li/a")
+                    self.assertEqual(site.element_text(menu[-1]), other_name)
+                    self.assertEqual(menu[-1].get("href"), other_href)
+                    active = [(item.get("href"), item.get("aria-current")) for item in menu
+                              if "aria-current" in item.attrib]
+                    self.assertEqual(active, expected_active)
+                    names = [site.element_text(item) for item in menu[:-1]]
+                    self.assertEqual(names, sorted(names, key=lambda name: name.casefold().replace("ё", "е")))
+                    crumbs = links.main.findall("nav[@class='breadcrumbs']/ol/li/*")
+                    self.assertEqual([(site.element_text(crumb), crumb.get("href")) for crumb in crumbs], expected_trail)
+                    if crumbs:
+                        self.assertEqual(crumbs[-1].get("aria-current"), "page")
+
+    def test_navigation_rejects_wrong_generator_section_and_breadcrumbs(self):
+        guide = next(guide for guide in self.guides if guide.section is not None)
+        sections = [section for section, _ in site.published_sections(self.guides)]
+        wrong_section = next(section for section in sections if section.slug != guide.section.slug)
+        path = self.output / guide.route("en") / "index.html"
+        with patch.object(site, "current_section", return_value=wrong_section):
+            html = site.guide_page(guide, "en", "", stylesheet="/assets/site.css", sections=sections)
+            with self.assertRaisesRegex(ValueError, "active section"):
+                site.check_navigation(path, site.PageLinks(html, path), "en", "", sections, guide)
+        wrong_trail = [("Home", "en/"), (wrong_section.names["en"], wrong_section.route("en")),
+                       (guide.text["en"]["title"], None)]
+        with patch.object(site, "breadcrumb_trail", return_value=wrong_trail):
+            html = site.guide_page(guide, "en", "", stylesheet="/assets/site.css", sections=sections)
+            with self.assertRaisesRegex(ValueError, "invalid breadcrumb"):
+                site.check_navigation(path, site.PageLinks(html, path), "en", "", sections, guide)
+
+    def test_navigation_rejects_hidden_controls_and_invalid_markup_or_script(self):
+        self.build_site("/preview", b"body { color: black; }")
+        guide = next(guide for guide in self.guides if guide.section is not None)
+        sections = [section for section, _ in site.published_sections(self.guides)]
+        path = self.output / guide.route("en") / "index.html"
+        html = path.read_text(encoding="utf-8")
+        script = re.search(r'<script id="section-menu-behavior">.*?</script>', html, re.DOTALL)[0]
+        for old, new, error in (
+            ('class="section-menu"', 'class="section-menu" open', "section menu disclosure"),
+            ('class="section-menu"', 'class="section-menu" hidden', "hidden or inert"),
+            ('class="header-navigation"', 'class="header-navigation" inert', "hidden or inert"),
+            ('<summary>', '<summary aria-hidden="true">', "hidden or inert"),
+            ('<summary>', '<summary tabindex="-1">', "outside normal keyboard navigation"),
+            ('<summary>', '<summary aria-expanded="false">', "section menu disclosure"),
+            ('<summary>', '<summary role="presentation">', "section menu disclosure"),
+            ('aria-current="location"', 'aria-current="location" tabindex="-1"', "outside normal keyboard navigation"),
+            ('aria-current="location"', 'aria-current="location" hidden', "hidden or inert"),
+            (f'>{site.escape(guide.section.names["en"])}</a>', '>Wrong section</a>', "section menu order"),
+            ('class="brand"', 'class="brand" tabindex="-1"', "outside normal keyboard navigation"),
+            ('class="language-switcher"', 'class="wrong"', "language switch"),
+            ('aria-label="Breadcrumbs"', 'aria-label="Breadcrumbs" hidden', "hidden or inert"),
+            ('<span aria-current="page">', '<span>', "current breadcrumb"),
+            (script, "", "section menu script"),
+            (script, script + script, "section menu script"),
+            (script, script.replace('document.addEventListener("focusin", dismissOutside);', ''), "section menu script"),
+        ):
+            with self.subTest(error=error, new=new[:80]):
+                modified = html.replace(old, new, 1)
+                self.assertNotEqual(modified, html)
+                with self.assertRaisesRegex(ValueError, error):
+                    site.check_navigation(path, site.PageLinks(modified, path), "en", "/preview", sections, guide)
+        # The full site check also rejects an inaccessible generated page.
+        path.write_text(html.replace('class="section-menu"', 'class="section-menu" hidden', 1), encoding="utf-8")
+        with patch.object(site, "check_artwork"), self.assertRaisesRegex(ValueError, "hidden or inert"):
+            site.validate(self.output, self.guides, "/preview")
 
     def test_section_content_and_icon_validation(self):
         self.build_site("/preview", b"body { color: black; }")
