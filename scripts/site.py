@@ -53,6 +53,7 @@ LANGUAGES = {
         "home": "Home",
         "breadcrumbs": "Breadcrumbs",
         "catalog": "Guides by topic",
+        "recently_published": "Recently published",
         "catalog_description": "An open educational collection of illustrated guides across disciplines in English. Browse by topic, read online or download printable A4 PDFs.",
         "catalog_preview_alt": "Examples of illustrated guides from The World, Illustrated",
         "og_locale": "en_US",
@@ -71,6 +72,7 @@ LANGUAGES = {
         "home": "Главная",
         "breadcrumbs": "Хлебные крошки",
         "catalog": "Справочники по темам",
+        "recently_published": "Новые материалы",
         "catalog_description": "Открытая образовательная коллекция визуальных справочников по разным областям знаний на русском языке. Выбирайте раздел, изучайте материалы онлайн или скачивайте PDF формата A4 для печати.",
         "catalog_preview_alt": "Примеры справочников проекта «Мир в иллюстрациях»",
         "og_locale": "ru_RU",
@@ -337,8 +339,10 @@ def read_guides() -> list[Guide]:
         if not isinstance(landscape, bool):
             raise ValueError(f"{path}: landscape must be a boolean")
         publication_date = optional_date(data, "publication_date", path)
+        if publication_date is None:
+            raise ValueError(f"{path}: publication_date is required")
         update_date = optional_date(data, "update_date", path)
-        if publication_date and update_date and update_date < publication_date:
+        if update_date and update_date < publication_date:
             raise ValueError(f"{path}: update_date must be on or after publication_date")
         guides.append(Guide(path.parent, translations, sources, document_ids, section, related,
                             landscape, publication_date, update_date))
@@ -381,6 +385,15 @@ def current_section(target: Guide | Section | None, sections: list[Section]) -> 
 
 def sorted_section_guides(guides: list[Guide], language: str) -> list[Guide]:
     return sorted(guides, key=lambda guide: title_key(language, guide.text[language]["title"], guide.slug))
+
+
+def recently_published_guides(guides: list[Guide]) -> list[Guide]:
+    def sort_key(guide: Guide) -> tuple[int, str]:
+        if guide.publication_date is None:
+            raise ValueError(f"{guide.directory / 'guide.toml'}: publication_date is required")
+        return -guide.publication_date.toordinal(), guide.slug
+
+    return sorted(guides, key=sort_key)[:4]
 
 
 def redirect_script(redirect: str) -> str:
@@ -583,34 +596,52 @@ def catalog_page(groups: list[tuple[Section, list[Guide]]], language: str, base:
         </a>
       </li>""")
     listing = "\n".join(cards)
+    recent = recently_published_guides([guide for _, members in groups for guide in members])
+    recent_cards = guide_cards(recent, language, base, heading="h3")
     body = f"""    <div class="catalog-intro">
       <h1>{escape(labels["catalog"])}</h1>
       <p>{escape(labels["catalog_description"])}</p>
     </div>
     <ul class="section-catalog">
 {listing}
-    </ul>"""
+    </ul>
+    <section class="recently-published">
+      <h2>{escape(labels["recently_published"])}</h2>
+      <ul class="section-guide-list">
+{recent_cards}
+      </ul>
+    </section>"""
     return page(body, language, base, stylesheet=stylesheet, sections=[section for section, _ in groups])
+
+
+def guide_card_preview_size(guide: Guide) -> tuple[int, int]:
+    # Reserve the A4 aspect ratio before the lazy SVG loads. CSS sets the displayed width.
+    return (297, 210) if guide.landscape else (210, 297)
+
+
+def guide_cards(guides: list[Guide], language: str, base: str, *, heading: str) -> str:
+    cards = []
+    for guide in guides:
+        copy = guide.text[language]
+        route = f"{base}/{guide.route(language)}"
+        svg = guide.filename(language, "svg")
+        width, height = guide_card_preview_size(guide)
+        cards.append(f"""      <li>
+        <a class="section-guide-card" href="{route}">
+          <img src="{route}{svg}" width="{width}" height="{height}" alt="" loading="lazy">
+          <div>
+            <{heading}>{escape(copy["title"])}</{heading}>
+            <p>{escape(copy["description"])}</p>
+          </div>
+        </a>
+      </li>""")
+    return "\n".join(cards)
 
 
 def section_page(
     section: Section, guides: list[Guide], language: str, base: str, *, stylesheet: str, sections: list[Section],
 ) -> str:
-    cards = []
-    for guide in sorted_section_guides(guides, language):
-        copy = guide.text[language]
-        route = f"{base}/{guide.route(language)}"
-        svg = guide.filename(language, "svg")
-        cards.append(f"""      <li>
-        <a class="section-guide-card" href="{route}">
-          <img src="{route}{svg}" alt="" loading="lazy">
-          <div>
-            <h2>{escape(copy["title"])}</h2>
-            <p>{escape(copy["description"])}</p>
-          </div>
-        </a>
-      </li>""")
-    listing = "\n".join(cards)
+    listing = guide_cards(sorted_section_guides(guides, language), language, base, heading="h2")
     body = f"""    <div class="section-intro">
       <img class="section-icon" src="{base}/{section.icon_route}" width="88" height="88" alt="">
       <div>
@@ -1243,17 +1274,47 @@ def check_pdf_metadata(pdf: Path, info: str, guide: Guide, language: str) -> Non
         raise ValueError(f"{pdf}: trailer IDs must match document and instance metadata")
 
 
+def svg_absolute_length(value: str) -> float:
+    # SVG intrinsic lengths use CSS absolute units. Unitless values are pixels.
+    length = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(px|pt|pc|in|cm|mm|q)?",
+                          value.strip(), re.IGNORECASE)
+    if length is None:
+        raise ValueError("expected an absolute SVG length")
+    scales = {"px": 1, "pt": 96 / 72, "pc": 16, "in": 96, "cm": 96 / 2.54,
+              "mm": 96 / 25.4, "q": 96 / 101.6}
+    pixels = float(length[1]) * scales[(length[2] or "px").lower()]
+    if not math.isfinite(pixels) or pixels <= 0:
+        raise ValueError("expected a positive, finite SVG length")
+    return pixels
+
+
 def check_artwork(pdf: Path, svg: Path, guide: Guide, language: str) -> None:
     info = command(["pdfinfo", "-enc", "UTF-8", str(pdf)], env=os.environ | {"LC_ALL": "C"})
     size = re.search(r"^Page size:\s*([\d.]+) x ([\d.]+) pts", info, re.MULTILINE)
-    short, long = sorted(map(float, size.groups())) if size else (0, 0)
+    width, height = map(float, size.groups()) if size else (0, 0)
+    short, long = sorted((width, height))
     a4 = abs(short - 595.28) < 0.5 and abs(long - 841.89) < 0.5
     if not a4 or not re.search(r"^Pages:\s*1\s*$", info, re.MULTILINE):
         raise ValueError(f"{pdf}: expected a single A4 page")
+    rotation = re.search(r"^Page rot:[ \t]*([+-]?\d+)[ \t]*$", info, re.MULTILINE)
+    if rotation is None or int(rotation[1]) % 90:
+        raise ValueError(f"{pdf}: expected a page rotation in multiples of 90 degrees")
+    if int(rotation[1]) % 180:
+        width, height = height, width
+    if (width > height) != guide.landscape:
+        raise ValueError(f"{pdf}: A4 orientation must match landscape in guide.toml")
     check_pdf_metadata(pdf, info, guide, language)
     image = ElementTree.parse(svg).getroot()
     if image.tag != "{http://www.w3.org/2000/svg}svg" or not len(image):
         raise ValueError(f"{svg}: expected a nonempty SVG")
+    try:
+        image_width = svg_absolute_length(image.get("width", ""))
+        image_height = svg_absolute_length(image.get("height", ""))
+    except ValueError as error:
+        raise ValueError(f"{svg}: invalid SVG intrinsic dimensions") from error
+    preview_width, preview_height = guide_card_preview_size(guide)
+    if not math.isclose(image_width / image_height, preview_width / preview_height, rel_tol=0.002):
+        raise ValueError(f"{svg}: SVG aspect ratio must match the A4 card preview")
 
 
 def check_section_icon(path: Path) -> None:
@@ -1380,6 +1441,17 @@ def check_navigation(
         raise ValueError(f"{path}: invalid shared footer attribution")
 
 
+def valid_guide_card_image(image: ElementTree.Element | None, guide: Guide, language: str, route: str) -> bool:
+    width, height = guide_card_preview_size(guide)
+    return image is not None and image.attrib == {
+        "src": route + guide.filename(language, "svg"),
+        "width": str(width),
+        "height": str(height),
+        "alt": "",
+        "loading": "lazy",
+    }
+
+
 def check_catalog_content(
     path: Path, links: PageLinks, groups: list[tuple[Section, list[Guide]]], language: str, base: str,
 ) -> None:
@@ -1389,7 +1461,8 @@ def check_catalog_content(
     listing = main.find("ul[@class='section-catalog']") if main is not None else None
     title = intro.find("h1") if intro is not None else None
     description = intro.find("p") if intro is not None else None
-    if (intro is None or listing is None or list(main) != [intro, listing]
+    recent = main.find("section[@class='recently-published']") if main is not None else None
+    if (intro is None or listing is None or recent is None or list(main) != [intro, listing, recent]
             or list(intro) != [title, description] or element_text(title) != labels["catalog"]
             or element_text(description) != labels["catalog_description"]):
         raise ValueError(f"{path}: invalid localized catalog introduction or layout")
@@ -1410,6 +1483,30 @@ def check_catalog_content(
                 or element_text(count) != material_count(language, len(members))):
             raise ValueError(f"{path}: invalid or out-of-order catalog section card for {section.slug}")
         check_navigation_accessibility(path, item, *card.iter())
+
+    heading = recent.find("h2")
+    recent_list = recent.find("ul[@class='section-guide-list']")
+    expected = recently_published_guides([guide for _, members in groups for guide in members])
+    if (heading is None or recent_list is None or list(recent) != [heading, recent_list]
+            or element_text(heading) != labels["recently_published"] or len(recent_list) != len(expected)):
+        raise ValueError(f"{path}: incorrect recently published block")
+    check_navigation_accessibility(path, *recent.iter())
+    for item, guide in zip(recent_list, expected):
+        card = item.find("a[@class='section-guide-card']")
+        route = f"{base}/{guide.route(language)}"
+        copy = guide.text[language]
+        if (item.tag != "li" or card is None or list(item) != [card]
+                or card.get("href") != route):
+            raise ValueError(f"{path}: invalid or out-of-order recently published card for {guide.slug}")
+        image = card.find("img")
+        content = card.find("div")
+        title = content.find("h3") if content is not None else None
+        description = content.find("p") if content is not None else None
+        if (image is None or content is None or list(card) != [image, content]
+                or list(content) != [title, description]
+                or not valid_guide_card_image(image, guide, language, route)
+                or element_text(title) != copy["title"] or element_text(description) != copy["description"]):
+            raise ValueError(f"{path}: invalid recently published card content for {guide.slug}")
 
 
 def check_section_content(
@@ -1433,7 +1530,7 @@ def check_section_content(
         route = f"{base}/{guide.route(language)}"
         copy = guide.text[language]
         if (item.tag != "li" or len(item) != 1 or card is None or card.get("href") != route
-                or card.find("img") is None or card.find("img").get("src") != route + guide.filename(language, "svg")
+                or not valid_guide_card_image(card.find("img"), guide, language, route)
                 or element_text(card.find("div/h2")) != copy["title"]
                 or element_text(card.find("div/p")) != copy["description"]):
             raise ValueError(f"{path}: invalid or out-of-order section card for {guide.slug}")
@@ -1508,6 +1605,10 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
         other = "ru" if language == "en" else "en"
         catalog_links = {f"{base}/{language}/", f"{base}/{other}/"}
         catalog_previews = {f"{base}/{section.icon_route}" for section in sections}
+        for guide in recently_published_guides(guides):
+            route = guide.route(language)
+            catalog_links.add(f"{base}/{route}")
+            catalog_previews.add(f"{base}/{route}{guide.filename(language, 'svg')}")
         for guide in guides:
             route = guide.route(language)
             pdf = route + guide.filename(language, "pdf")

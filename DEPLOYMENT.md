@@ -381,6 +381,27 @@ The script exits with code 0 for `VERIFIED`, 1 for `FAILED` and 2 for
 `INCONCLUSIVE`. The scheduled workflow records an inconclusive result as a
 warning with an explicit summary.
 
+## Publication dates for new materials
+
+Before starting a deployment that introduces new materials, agree the intended
+first public publication date for each material. Set the shared `publication_date`
+in its `guide.toml` to that calendar date (`YYYY-MM-DD`) and validate the resulting
+build. The date describes first public availability at `https://world-illustrated.com/`.
+Keep the original date for already published materials, including during corrections
+and other updates.
+
+Before approving the production deployment, verify the intended date against the
+scheduled publication day and the metadata of the exact source commit. If the first
+publication is postponed to a different day, leave the outdated artifact undeployed,
+update the metadata on a new commit and build and validate a new artifact. Approve
+only the corrected build. After publication, confirm the date against the successful
+production release record and verify that the new localized material pages are
+publicly available. Check both homepages on desktop and mobile, including the
+recently published cards, their order, links and previews. If production availability
+began on a different day, establish the actual first public date from the release
+records and correct the metadata in a subsequent validated deployment. Preserve that
+confirmed date thereafter.
+
 ## First public deployment verification
 
 The first production deployment was verified on 25 December 2026 for

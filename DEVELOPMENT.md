@@ -47,7 +47,8 @@ order, with Other guides last, and a link to the equivalent page in the other
 language. Section and material pages have linked breadcrumbs. The shared footer
 contains author and license attribution and is the place to add links to published
 service pages. The check command verifies the root redirect, local links, header,
-section menu, breadcrumbs, homepage section cards and counts, section pages and icons,
+section menu, breadcrumbs, homepage section cards, counts and recently published materials,
+section pages and icons,
 both versions of each guide, the SVGs,
 the one-page A4 PDFs, and the SEO metadata and crawl files.
 Every HTML page links to `assets/site.<sha256>.css` under its configured base
@@ -223,14 +224,19 @@ compiler clock is independent of Git history. LuaTeX's `suppressoptionalinfo`
 flags suppress automatic Info dates. The shared `latex/guide-pdf-metadata.tex`
 adapts the pinned PDF management package to omit automatic Info and XMP dates.
 
-Optional top-level `publication_date` and `update_date` fields in `guide.toml`
-accept calendar dates in `YYYY-MM-DD` format (a TOML date or quoted date).
-They deliberately supply the same dates to both PDF language editions.
-A publication date sets Info `CreationDate`, XMP `CreateDate` and `dc:date`.
-An update date sets Info `ModDate` and XMP `ModifyDate` and `MetadataDate`.
-The update date must be on or after the publication date when both are given.
-The validation compares the raw Info and XMP values with these declarations.
-Absent dates remain absent in the PDF, including when a guide has no dates.
+The required top-level `publication_date` and optional `update_date` fields in
+`guide.toml` accept calendar dates in `YYYY-MM-DD` format (a TOML date or quoted
+date). Use one publication date for both language editions, representing the
+first day the material was publicly available at `https://world-illustrated.com/`.
+Preserve it during corrections, expansions and other updates. For a new material,
+agree the intended date before deploying; follow the
+[first publication procedure](DEPLOYMENT.md#publication-dates-for-new-materials)
+if deployment is postponed and to confirm the actual date after publication.
+
+The publication date sets Info `CreationDate`, XMP `CreateDate` and `dc:date` in
+both PDFs. An update date sets Info `ModDate` and XMP `ModifyDate` and `MetadataDate`
+and must be on or after the publication date. Validation compares the raw Info
+and XMP values with these declarations. An absent update date remains absent.
 
 Each localized guide has a persistent `pdf_document_id` UUID under its
 language table in `guide.toml`. The initial 30 values preserve the XMP
@@ -345,15 +351,18 @@ point. Create `materials/<slug>/` with a lowercase, hyphenated slug and add:
 - `guide.toml` with `pdf_document_id`, `title`, `description`, and diagram `alt`
   text under both `[en]` and `[ru]`. Generate a unique UUID for each edition
   once (for example, run `python3 -c 'from uuid import uuid4; print(uuid4())'`
-  twice) and retain those IDs throughout the material's lifecycle. Declare any
-  deliberately included PDF publication or update dates before the language
-  tables, using the optional fields described above. Add a `[[sources]]` entry for each source with a `url`
+  twice) and retain those IDs throughout the material's lifecycle. Declare the
+  required `publication_date` and any `update_date` before the language tables,
+  following the publication procedure described above. Add a `[[sources]]` entry for each source with a `url`
   and the link text in `en` and `ru`.
 - `guide.tex` with the layout and artwork. Load `../../latex/guide-layout.tex`
   in the preamble after `geometry` and `tikz`. The build defines
   `\GuideRussian` for the Russian edition. Put any editable inputs alongside
   the TeX file and use paths relative to that directory. Both editions must
-  produce a standalone one-page A4 PDF.
+  produce a standalone one-page A4 PDF. For landscape guides, declare
+  `landscape = true` in `guide.toml` before the language tables. The build checks
+  the visible PDF orientation, including page rotation, and the intrinsic SVG
+  aspect ratio against the dimensions reserved for card previews.
 
 Follow the example's `\DocumentMetadata` and `\hypersetup` settings to record the
 author and CC BY 4.0 URL in the PDF metadata. The guide page displays the
@@ -392,6 +401,15 @@ generates the shared icons as
 `assets/section-icons/<id>.svg` from the same TikZ sources used in the PDF
 headers. Section pages list their guides by localized title, with the material
 identifier as the tie-break, and use localized share previews.
+
+Below the section cards, both homepages show up to four recently published
+materials, selected by `publication_date` descending and material identifier
+ascending for equal dates. The same selection and order are used in both
+languages, with localized titles, descriptions, links and proportional SVG
+previews. New materials join the list automatically when they rank among the
+four most recent. Build validation checks this list in both languages and under
+both base paths. Check the cards and their links on desktop and mobile before
+publication and again after an approved production deployment.
 
 Guides without a section appear under Other guides, whose reserved identifier
 is `other`. Omit the `section` field for these guides. The material identifier
