@@ -2,10 +2,12 @@
 
 from collections import Counter, defaultdict
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
 from functools import partial, wraps
 from hashlib import file_digest, sha1
+from html import unescape
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -32,6 +34,7 @@ from urllib.request import build_opener, ProxyHandler, Request
 from uuid import uuid4
 
 from scripts import deploy_site as deploy, github_api_transport, production_integrity as integrity, stylesheet
+from scripts.section_catalog import material_count, title_key
 from scripts.run_deployment_benchmark import (ALL_SCENARIOS, CODE_FILES, CURRENT_SCENARIOS, NETWORK_PROFILES, SIZES, SCALE_SCENARIOS,
                                               initial_report, output_session, parse_args, require, write_atomic, write_report)
 
@@ -89,6 +92,122 @@ def fixture_delta(before, after):
             "changed": {path for path in before.keys() & after.keys() if before[path] != after[path]}}
 
 
+@dataclass(frozen=True)
+class SectionCard:
+    slug: str
+    title: str
+    markup: bytes
+
+
+@dataclass(frozen=True)
+class SectionListing:
+    surrounding: tuple[bytes, bytes, bytes]
+    cards: tuple[SectionCard, ...]
+
+
+def section_catalogs(site):
+    pages = {language: {path.parent.name: path for path in sorted((site / language / "sections").glob("*/index.html"))}
+             for language in LANGUAGES}
+    require(pages["en"].keys() == pages["ru"].keys(), "Incomplete bilingual section catalogs")
+    return pages
+
+
+def read_section_listing(path, language):
+    html = path.read_bytes()
+    listings = list(re.finditer(rb'<ul class="section-guide-list">\n(.*?)\n    </ul>', html, re.DOTALL))
+    counts = list(re.finditer(rb'<p class="section-count">([^<]*)</p>', html))
+    require(len(listings) == len(counts) == 1, f"Unexpected fixture section structure: {path}")
+    listing, count = listings[0], counts[0]
+    require(count.end(1) < listing.start(1), f"Unexpected fixture section layout: {path}")
+    cards = []
+    for match in re.finditer(
+        rb'      <li>\n        <a class="section-guide-card" href="/(en|ru)/([a-z0-9]+(?:-[a-z0-9]+)*)/">.*?</li>',
+        listing[1], re.DOTALL,
+    ):
+        markup = match[0]
+        slug = match[2].decode()
+        titles = re.findall(rb"<h2>([^<]*)</h2>", markup)
+        preview = f'src="/{language}/{slug}/{slug}.{language}.svg"'.encode()
+        require(match[1].decode() == language and len(titles) == 1 and markup.count(preview) == 1,
+                f"Unexpected fixture section card: {path}: {slug}")
+        cards.append(SectionCard(slug, unescape(titles[0].decode()), markup))
+    require(cards and b"\n".join(card.markup for card in cards) == listing[1]
+            and len({card.slug for card in cards}) == len(cards),
+            f"Unexpected fixture section cards: {path}")
+    require(count[1] == material_count(language, len(cards)).encode(),
+            f"Unexpected fixture section material count: {path}")
+    require(cards == sorted(cards, key=lambda card: title_key(language, card.title, card.slug)),
+            f"Unexpected fixture section card order: {path}")
+    surrounding = (html[:count.start(1)], html[count.end(1):listing.start(1)], html[listing.end(1):])
+    return SectionListing(surrounding, tuple(cards))
+
+
+def clone_section_card(card, slug, language):
+    old_href = f'href="/{language}/{card.slug}/"'.encode()
+    new_href = f'href="/{language}/{slug}/"'.encode()
+    old_preview = f'src="/{language}/{card.slug}/{card.slug}.{language}.svg"'.encode()
+    new_preview = f'src="/{language}/{slug}/{slug}.{language}.svg"'.encode()
+    markup = card.markup.replace(old_href, new_href, 1).replace(old_preview, new_preview, 1)
+    return SectionCard(slug, card.title, markup)
+
+
+def section_clones(listing, additions, language):
+    by_slug = {card.slug: card for card in listing.cards}
+    return [clone_section_card(by_slug[template], slug, language)
+            for slug, template in additions if template in by_slug]
+
+
+def add_guides_to_sections(site, additions):
+    pages = section_catalogs(site)
+    if not pages["en"]:
+        # Older authenticated artifacts predate section catalogs.
+        return
+    for language, sections in pages.items():
+        seen = set()
+        for path in sections.values():
+            listing = read_section_listing(path, language)
+            clones = section_clones(listing, additions, language)
+            if not clones:
+                continue
+            for clone in clones:
+                require(clone.slug not in seen, f"Duplicate source section card for {clone.slug}")
+                seen.add(clone.slug)
+            cards = sorted((*listing.cards, *clones), key=lambda card: title_key(language, card.title, card.slug))
+            prefix, middle, suffix = listing.surrounding
+            replace_file(path, prefix + material_count(language, len(cards)).encode()
+                         + middle + b"\n".join(card.markup for card in cards) + suffix)
+        require(seen == {slug for slug, _ in additions}, f"Missing source section cards: {language}")
+
+
+def verify_section_additions(source, target, additions):
+    before, after = section_catalogs(source), section_catalogs(target)
+    changed = set()
+    for language, sections in before.items():
+        require(sections.keys() == after[language].keys(), f"Unexpected fixture section inventory: {language}")
+        if not sections:
+            continue
+        seen = set()
+        for slug, path in sections.items():
+            original = read_section_listing(path, language)
+            clones = section_clones(original, additions, language)
+            if not clones:
+                continue
+            expected = {card.slug: card for card in original.cards}
+            for clone in clones:
+                require(clone.slug not in expected and clone.slug not in seen,
+                        f"Duplicate source section card for {clone.slug}")
+                expected[clone.slug] = clone
+                seen.add(clone.slug)
+            actual_path = after[language][slug]
+            actual = read_section_listing(actual_path, language)
+            require(actual.surrounding == original.surrounding
+                    and {card.slug: card for card in actual.cards} == expected,
+                    f"Unexpected fixture section catalog: {actual_path}")
+            changed.add(path.relative_to(source).as_posix())
+        require(seen == {slug for slug, _ in additions}, f"Missing source section cards: {language}")
+    return changed
+
+
 def verify_scaled_collection(source_site, scaled_site, source, scaled, templates, size):
     original_slugs = set(templates)
     additions = [(f"benchmark-{index:04d}", templates[index % len(templates)])
@@ -96,11 +215,10 @@ def verify_scaled_collection(source_site, scaled_site, source, scaled, templates
     expected_slugs = original_slugs | {slug for slug, _ in additions}
     verify_collection(scaled, expected_slugs)
     added = expected_slugs - original_slugs
+    changed = CATALOG_DELTA | verify_added_guides(source_site, scaled_site, additions) if additions else set()
     expected = {"added": {path for slug in added for path in guide_files(slug)},
-                "changed": CATALOG_DELTA if added else set(), "removed": set()}
+                "changed": changed, "removed": set()}
     require(fixture_delta(source, scaled) == expected, "Unexpected scaled fixture delta")
-    if additions:
-        verify_added_guides(source_site, scaled_site, additions)
 
 
 def verify_annotation(original, path, marker):
@@ -164,6 +282,7 @@ def verify_added_guides(source, target, additions):
                for slug, _ in additions for language in LANGUAGES]
     require((target / "sitemap.xml").read_bytes() == prefix + b"".join(entries) + closing + suffix,
             "Unexpected fixture sitemap")
+    return verify_section_additions(source, target, additions)
 
 
 def benchmark_plan(sizes, selected, repeats):
@@ -197,10 +316,10 @@ def verify_scenario(base, target, before, after, scenario, slugs):
     elif scenario in {"guide-update", "interrupted", "guide-update-large"}:
         changed = guide_files(LARGE_GUIDE if scenario == "guide-update-large" else GUIDE)
     elif scenario == "guide-add":
-        added, changed = guide_files(ADDED_GUIDE), CATALOG_DELTA
+        added = guide_files(ADDED_GUIDE)
         after_slugs = slugs | {ADDED_GUIDE}
     elif scenario == "guide-delete":
-        removed, changed = guide_files(ADDED_GUIDE), CATALOG_DELTA
+        removed = guide_files(ADDED_GUIDE)
         before_slugs = slugs | {ADDED_GUIDE}
     elif scenario == "css":
         old, new = stylesheet.active_path(before), stylesheet.active_path(after)
@@ -214,6 +333,10 @@ def verify_scenario(base, target, before, after, scenario, slugs):
         require(scenario == "repeat", f"Unknown scenario: {scenario}")
     verify_collection(before, before_slugs)
     verify_collection(after, after_slugs)
+    if scenario == "guide-add":
+        changed = CATALOG_DELTA | verify_added_guides(base, target, [(ADDED_GUIDE, GUIDE)])
+    elif scenario == "guide-delete":
+        changed = CATALOG_DELTA | verify_added_guides(target, base, [(ADDED_GUIDE, GUIDE)])
     actual = fixture_delta(before, after)
     expected = {"added": added, "removed": removed, "changed": changed}
     require(actual == expected, f"Unexpected {scenario} fixture delta: expected={expected}, observed={actual}")
@@ -223,10 +346,6 @@ def verify_scenario(base, target, before, after, scenario, slugs):
     elif scenario in {"guide-update", "interrupted", "guide-update-large"}:
         for path in sorted(changed):
             verify_annotation((base / path).read_bytes(), target / path, "benchmark update")
-    elif scenario == "guide-add":
-        verify_added_guides(base, target, [(ADDED_GUIDE, GUIDE)])
-    elif scenario == "guide-delete":
-        verify_added_guides(target, base, [(ADDED_GUIDE, GUIDE)])
     elif scenario == "css":
         require((target / new).read_bytes() == (base / old).read_bytes() + b"\n/* benchmark CSS update */\n",
                 "Unexpected CSS fixture payload")
@@ -271,6 +390,7 @@ def add_guides(site, additions):
     urls = "".join(f"  <url>\n    <loc>https://{deploy.HOST}/{language}/{slug}/</loc>\n  </url>\n"
                    for slug, _ in additions for language in LANGUAGES)
     replace_file(sitemap, sitemap.read_text().replace("</urlset>", urls + "</urlset>").encode())
+    add_guides_to_sections(site, additions)
 
 
 def update_guide(site, slug):
@@ -1637,8 +1757,8 @@ def environment():
     build_image = Path("build-env/image.lock").read_text().strip()
     require(os.environ.get("BENCHMARK_BUILD_ENV_IMAGE") == build_image,
             "Container base image identity differs from the reference image lock")
-    code = [Path(__file__), Path(deploy.__file__), Path(integrity.__file__), Path(github_api_transport.__file__), Path(stylesheet.__file__),
-            Path(require.__code__.co_filename)]
+    code = [Path(__file__), Path(deploy.__file__), Path(integrity.__file__), Path(github_api_transport.__file__),
+            Path(stylesheet.__file__), Path(material_count.__code__.co_filename), Path(require.__code__.co_filename)]
     require({path.name for path in code} == set(CODE_FILES), "Worker code identity inventory differs from launcher")
     return {"platform": platform.platform(), "machine": platform.machine(), "python": platform.python_version(),
             "source_only_python": source_only_python(),

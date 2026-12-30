@@ -202,6 +202,96 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual((self.root / "en/old-guide/host.txt").read_bytes(), b"keep")
         self.assert_host_preserved()
 
+    def test_section_pages_publish_and_restore(self):
+        self.publish_first()
+        paths = {f"{language}/sections/other/{name}" for language in ("en", "ru")
+                 for name in ("index.html", "section.png")} | {"assets/section-icons/other.svg"}
+        sections = {self.root / f"{language}/sections/other/index.html": self.root / f"{language}/z-new-guide/index.html"
+                    for language in ("en", "ru")}
+        paths.update(path.relative_to(self.root).as_posix() for path in sections.values())
+        for path in paths:
+            target = self.second / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(path.encode())
+        self.digest2 = deploy.digest(deploy.release(deploy.file_map(self.second), self.second_commit))
+        self.prepare_second()
+        rename = self.remote.rename
+        published = set()
+
+        def verify_publish_order(source, destination, **kwargs):
+            if destination in sections:
+                self.assertTrue(sections[destination].is_file())
+                published.add(destination)
+            return rename(source, destination, **kwargs)
+
+        with patch.object(self.remote, "rename", side_effect=verify_publish_order):
+            self.publish_second()
+        self.assertEqual(published, sections.keys())
+        deploy.finish(self.remote, self.backup2, "after")
+        self.assert_release(self.second, self.second_commit)
+        remove_file = self.remote.remove_file
+        removed = set()
+
+        def verify_remove_order(path):
+            for section, guide in sections.items():
+                if path == guide:
+                    self.assertFalse(section.exists())
+                    removed.add(guide)
+            return remove_file(path)
+
+        with patch.object(self.remote, "remove_file", side_effect=verify_remove_order):
+            deploy.restore(self.remote, self.backup2)
+        self.assertEqual(removed, set(sections.values()))
+        deploy.finish(self.remote, self.backup2, "before")
+        self.assert_release(self.first, self.first_commit)
+        for path in paths:
+            self.assertFalse((self.root / path).exists())
+        self.assertFalse((self.root / "en/sections").exists())
+        self.assertFalse((self.root / "ru/sections").exists())
+        self.assertFalse((self.root / "assets/section-icons").exists())
+
+    def test_existing_section_waits_for_new_material_page(self):
+        section = "en/sections/history/index.html"
+        guide = "en/z-new-guide/index.html"
+        for directory, name, data in (
+            (self.first, section, b"Old section"),
+            (self.second, section, b'<a href="/en/z-new-guide/">New guide</a>'),
+            (self.second, guide, b"New guide"),
+        ):
+            target = directory / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        self.digest1 = deploy.digest(deploy.release(deploy.file_map(self.first), self.first_commit))
+        self.digest2 = deploy.digest(deploy.release(deploy.file_map(self.second), self.second_commit))
+        self.publish_first()
+        self.prepare_second()
+        rename = self.remote.rename
+        observed = []
+
+        def verify_publish_order(source, destination, **kwargs):
+            if destination == self.root / section:
+                observed.append((self.root / guide).is_file())
+            return rename(source, destination, **kwargs)
+
+        with patch.object(self.remote, "rename", side_effect=verify_publish_order):
+            self.publish_second()
+        self.assertEqual(observed, [True])
+        deploy.finish(self.remote, self.backup2, "after")
+        self.assert_release(self.second, self.second_commit)
+        remove_file = self.remote.remove_file
+        restored = []
+
+        def verify_restore_order(path):
+            if path == self.root / guide:
+                restored.append((self.root / section).read_bytes())
+            return remove_file(path)
+
+        with patch.object(self.remote, "remove_file", side_effect=verify_restore_order):
+            deploy.restore(self.remote, self.backup2)
+        self.assertEqual(restored, [b"Old section"])
+        deploy.finish(self.remote, self.backup2, "before")
+        self.assert_release(self.first, self.first_commit)
+
     def prepare_mixed_delta(self):
         # Only the CSS, one removed guide file and one added guide file differ.
         unchanged = deploy.FIXED_FILES - {"assets/site.css"}

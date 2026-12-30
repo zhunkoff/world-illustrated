@@ -17,7 +17,7 @@ from uuid import uuid4
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CODE_FILES = ("benchmark_deployment.py", "deploy_site.py", "production_integrity.py", "github_api_transport.py",
-              "stylesheet.py", "run_deployment_benchmark.py")
+              "stylesheet.py", "section_catalog.py", "run_deployment_benchmark.py")
 SNAPSHOT_FILES = tuple(f"scripts/{name}" for name in (*CODE_FILES, "benchmark.Dockerfile")) + (
     "build-env/image.lock",)
 

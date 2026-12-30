@@ -39,8 +39,9 @@ bytes.
 The site and downloads go to `dist/`. The default base path is `/` for hosting
 at [world-illustrated.com](https://world-illustrated.com/). Publish the contents
 of `dist/` in the web server's document root. Opening `/` redirects to the
-English catalog at `/en/`. The Russian catalog is at `/ru/`. The check command
-verifies the root redirect, local links, both versions of each guide, the SVGs,
+English catalog at `/en/`. The Russian catalog is at `/ru/`. Catalog headings link
+to the corresponding localized section pages. The check command verifies the
+root redirect, local links, section pages and icons, both versions of each guide, the SVGs,
 the one-page A4 PDFs, and the SEO metadata and crawl files.
 Every HTML page links to `assets/site.<sha256>.css` under its configured base
 path, where the filename contains the full SHA-256 of the emitted CSS bytes.
@@ -53,9 +54,9 @@ See [production hosting](HOSTING.md) for the document root and server
 configuration and [production deployment and recovery](DEPLOYMENT.md) for the
 publication procedure.
 
-Both catalogs and all guide pages have localized descriptions, canonical URLs,
+Both catalogs, section pages and all guide pages have localized descriptions, canonical URLs,
 reciprocal language links (`hreflang`), and Open Graph metadata with PNG previews.
-The build produces `sitemap.xml` with the localized catalog and guide URLs and
+The build produces `sitemap.xml` with the localized catalog, section and guide URLs and
 `robots.txt` with the sitemap URL. All these public URLs use the production
 domain and root path, including when `BASE_PATH` is overridden for a preview.
 
@@ -85,8 +86,8 @@ receive data only from the specified address, exclude subdomains, and keep
 Webvisor, automatic goals, e-commerce, content analytics and Tag Manager off.
 The counter uses the Moscow time zone (UTC+3) and RUB with no revenue tracking.
 
-`scripts/site.py` adds the counter to the shared page template for both catalogs
-and every localized guide. A normal document load initializes it once with
+`scripts/site.py` adds the counter to the shared page template for both catalogs,
+section pages and every localized guide. A normal document load initializes it once with
 `trackLinks` and `accurateTrackBounce` enabled and Webvisor and clickmap disabled.
 The root language redirect has no counter; the destination catalog records the
 pageview. The root script forwards the original query and fragment to `/en/`,
@@ -119,13 +120,14 @@ Use the standard reports for the same date range and attribution model.
 | Technologies → Devices | Device type; visitors, visits, pageviews |
 | Content → Popular | Page URL; pageviews, grouped by localized guide URL |
 | Content → Event parameters | `material_page` → section → guide → language; number of events |
+| Content → Event parameters | `section_page` → section → language; number of events |
 | Content → File downloads | File URL; download attempts, visitors who attempted a download |
 
 Apply the saved visit segments to the standard reports for the English and
 Russian versions. Both were created and read back on 2026-12-29 in the
 [counter's segment list](https://metrika.yandex.ru/segments?id=116318392).
 The settings use Behavior → Pageview → Page URL, with the full URL wildcard
-pattern covering the catalog and all material pages in the corresponding language.
+pattern covering the catalog, section and all material pages in the corresponding language.
 
 | Segment | Full URL pattern | Segment ID |
 | --- | --- | --- |
@@ -144,6 +146,8 @@ The section is taken from `guide.toml`, using the corresponding section
 identifier, or `uncategorized` when absent. The guide identifier is its material
 directory name. Both language versions use the same section and guide IDs.
 Catalog loads send `{"catalog_page":"en"}` or `{"catalog_page":"ru"}`.
+Section loads send `{"section_page":{"human-health":"en"}}` for example, using
+`uncategorized` for the section at `/en/sections/other/` or `/ru/sections/other/`.
 In Event parameters, expand `material_page` and compare the number of events
 at the section, guide and language levels. Each matching `init` parameter is
 associated with one page load. Use the standard Popular report for pageview
@@ -252,7 +256,8 @@ independent clean builds in temporary directories under `build/`:
   from the build artifact, a new hash-named stylesheet appears and every HTML
   page changes only its stylesheet URL.
 - A visible test mark added to a guide sampled in the current catalog previews, checking its
-  affected PDF, SVG and PNG files and the two catalog previews, while verifying
+  affected PDF, SVG and PNG files, the two catalog previews and any section previews
+  that include the changed guide, while verifying
   the remaining file hashes and document and instance identities.
 - A `/preview` build, comparing the file inventory and all non-HTML hashes
   and checking localized links and metadata for that base path.
@@ -357,7 +362,7 @@ the generated files in the ignored `build/` and `dist/` directories.
 Register a section when adding its first guide.
 
 1. Create `sections/<id>/` using a lowercase, hyphenated identifier.
-2. Add `section.toml` with a `name` under both `[en]` and `[ru]`.
+2. Add `section.toml` with a `name` and a short `description` under both `[en]` and `[ru]`.
 3. Add `icon.tex` with the TikZ drawing commands for the icon. Draw within
    the unit square from `(0,0)` to `(1,1)`. The shared header supplies the
    8 mm drawing area, color, and stroke style. Check the icon in grayscale at its
@@ -370,8 +375,16 @@ which repeats on every PDF page and appears in the SVG preview. See the
 [Moon phases guide](materials/moon-phases/) and its
 [section](sections/space-astronomy/) for examples.
 
-Both catalogs group guides by their localized section names. Guides without a
-section appear under Other guides.
+Both catalogs group guides by their localized section names and link each
+heading to `/en/sections/<id>/` or `/ru/sections/<id>/`. The build publishes
+pages only for sections with materials and generates the shared icons as
+`assets/section-icons/<id>.svg` from the same TikZ sources used in the PDF
+headers. Section pages list their guides by localized title, with the material
+identifier as the tie-break, and use localized share previews.
+
+Guides without a section appear under Other guides, whose reserved identifier
+is `other`. Omit the `section` field for these guides. The material identifier
+`sections` is reserved for the section URL namespace.
 
 With no `section` field, the header shows only the publication name. If the
 identifier is unknown, the build fails and reports the guide's `guide.toml`

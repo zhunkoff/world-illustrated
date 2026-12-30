@@ -11,6 +11,7 @@ import fcntl
 from hashlib import sha256, sha384, sha512
 from html import escape
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,8 +28,10 @@ from PIL import Image
 
 if __package__:
     from . import stylesheet
+    from .section_catalog import material_count, title_key
 else:
     import stylesheet
+    from section_catalog import material_count, title_key
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +53,7 @@ LANGUAGES = {
         "catalog_description": "Explore illustrated guides across disciplines, with online infographics and printable A4 PDFs in English.",
         "catalog_preview_alt": "Examples of illustrated guides from The World, Illustrated",
         "og_locale": "en_US",
-        "uncategorized": "Other guides",
+        "section_preview_alt": "Examples of illustrated guides in the section",
         "pdf": "Download PDF (A4)",
         "svg": "Open SVG",
         "sources": "Sources",
@@ -65,7 +68,7 @@ LANGUAGES = {
         "catalog_description": "Визуальные справочники по разным областям знаний: инфографика для просмотра онлайн и PDF формата A4 для печати на русском языке.",
         "catalog_preview_alt": "Примеры справочников проекта «Мир в иллюстрациях»",
         "og_locale": "ru_RU",
-        "uncategorized": "Другие справочники",
+        "section_preview_alt": "Примеры справочников из раздела",
         "pdf": "Скачать PDF (A4)",
         "svg": "Открыть SVG",
         "sources": "Источники",
@@ -74,13 +77,22 @@ LANGUAGES = {
     },
 }
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+OTHER_SECTION = "other"
 
 
 @dataclass(frozen=True)
 class Section:
     slug: str
     names: dict[str, str]
+    descriptions: dict[str, str]
     icon: Path
+
+    def route(self, language: str) -> str:
+        return f"{language}/sections/{self.slug}/"
+
+    @property
+    def icon_route(self) -> str:
+        return f"assets/section-icons/{self.slug}.svg"
 
 
 @dataclass(frozen=True)
@@ -110,14 +122,15 @@ def public_url(route: str) -> str:
     return PUBLIC_SITE_URL + route
 
 
-def page_route(language: str, guide: Guide | None = None) -> str:
-    return guide.route(language) if guide else f"{language}/"
+def page_route(language: str, target: Guide | Section | None = None) -> str:
+    return target.route(language) if target else f"{language}/"
 
 
-def preview_route(language: str, guide: Guide | None = None) -> str:
-    if guide is None:
+def preview_route(language: str, target: Guide | Section | None = None) -> str:
+    if target is None:
         return f"{language}/catalog.png"
-    return guide.route(language) + guide.filename(language, "png")
+    filename = target.filename(language, "png") if isinstance(target, Guide) else "section.png"
+    return target.route(language) + filename
 
 
 def stylesheet_url(site: Path, base: str) -> str:
@@ -158,26 +171,40 @@ class PageMetadata:
     open_graph: dict[str, str]
 
 
-def page_metadata(language: str, guide: Guide | None = None) -> PageMetadata:
+def page_copy(language: str, target: Guide | Section | None) -> dict[str, str]:
     labels = LANGUAGES[language]
-    copy = guide.text[language] if guide else {
+    if isinstance(target, Guide):
+        return target.text[language]
+    if isinstance(target, Section):
+        name = target.names[language]
+        return {
+            "title": name,
+            "description": target.descriptions[language],
+            "alt": f'{labels["section_preview_alt"]}: {name}',
+        }
+    return {
         "title": labels["catalog"],
         "description": labels["catalog_description"],
         "alt": labels["catalog_preview_alt"],
     }
+
+
+def page_metadata(language: str, target: Guide | Section | None = None) -> PageMetadata:
+    labels = LANGUAGES[language]
+    copy = page_copy(language, target)
     title = f'{copy["title"]} · {labels["brand"]}'
-    alternates = {lang: public_url(page_route(lang, guide)) for lang in LANGUAGES}
+    alternates = {lang: public_url(page_route(lang, target)) for lang in LANGUAGES}
     canonical = alternates[language]
     other = "ru" if language == "en" else "en"
     open_graph = {
         "og:title": title,
-        "og:type": "article" if guide else "website",
+        "og:type": "article" if isinstance(target, Guide) else "website",
         "og:description": copy["description"],
         "og:url": canonical,
         "og:site_name": labels["brand"],
         "og:locale": labels["og_locale"],
         "og:locale:alternate": LANGUAGES[other]["og_locale"],
-        "og:image": public_url(preview_route(language, guide)),
+        "og:image": public_url(preview_route(language, target)),
         "og:image:type": "image/png",
         "og:image:alt": copy["alt"],
     }
@@ -220,25 +247,25 @@ def optional_date(fields: dict, key: str, path: Path) -> date | None:
     raise ValueError(f"{path}: {key} must be a valid YYYY-MM-DD date")
 
 
+def read_section(path: Path) -> Section:
+    slug = path.parent.name
+    if not SLUG.fullmatch(slug):
+        raise ValueError(f"{path}: use a lowercase hyphenated directory name")
+    icon = path.with_name("icon.tex")
+    if not icon.is_file():
+        raise ValueError(f"{path}: icon.tex is missing")
+    with path.open("rb") as metadata:
+        data = tomllib.load(metadata)
+    names = {language: require_text(data.get(language), "name", path).strip()
+             for language in LANGUAGES}
+    descriptions = {language: require_text(data.get(language), "description", path).strip()
+                    for language in LANGUAGES}
+    return Section(slug, names, descriptions, icon)
+
+
 def read_sections() -> dict[str, Section]:
-    sections = {}
-    for path in sorted((ROOT / "sections").glob("*/section.toml")):
-        slug = path.parent.name
-        if not SLUG.fullmatch(slug):
-            raise ValueError(f"{path}: use a lowercase hyphenated directory name")
-        icon = path.with_name("icon.tex")
-        if not icon.is_file():
-            raise ValueError(f"{path}: icon.tex is missing")
-
-        with path.open("rb") as metadata:
-            data = tomllib.load(metadata)
-
-        names = {
-            language: require_text(data.get(language), "name", path).strip()
-            for language in LANGUAGES
-        }
-        sections[slug] = Section(slug, names, icon)
-    return sections
+    sections = [read_section(path) for path in sorted((ROOT / "sections").glob("*/section.toml"))]
+    return {section.slug: section for section in sections}
 
 
 def read_guides() -> list[Guide]:
@@ -248,6 +275,8 @@ def read_guides() -> list[Guide]:
     for path in sorted((ROOT / "materials").glob("*/guide.toml")):
         if not SLUG.fullmatch(path.parent.name):
             raise ValueError(f"{path}: use a lowercase hyphenated directory name")
+        if path.parent.name == "sections":
+            raise ValueError(f"{path}: material slug 'sections' is reserved for section pages")
         if not (path.parent / "guide.tex").is_file():
             raise ValueError(f"{path}: guide.tex is missing")
 
@@ -257,6 +286,8 @@ def read_guides() -> list[Guide]:
         section = None
         if "section" in data:
             slug = require_text(data, "section", path)
+            if slug == OTHER_SECTION:
+                raise ValueError(f"{path}: section {slug!r} is reserved for guides without a section")
             section = sections.get(slug)
             if section is None:
                 raise ValueError(f"{path}: unknown section {slug!r}")
@@ -311,6 +342,24 @@ def read_guides() -> list[Guide]:
     return guides
 
 
+def published_sections(guides: list[Guide]) -> list[tuple[Section, list[Guide]]]:
+    groups: dict[str, tuple[Section, list[Guide]]] = {}
+    for guide in guides:
+        if guide.section is None:
+            if OTHER_SECTION not in groups:
+                other = read_section(ROOT / "sections" / OTHER_SECTION / "section.toml")
+                groups[OTHER_SECTION] = (other, [])
+            group = groups[OTHER_SECTION]
+        else:
+            group = groups.setdefault(guide.section.slug, (guide.section, []))
+        group[1].append(guide)
+    return list(groups.values())
+
+
+def sorted_section_guides(guides: list[Guide], language: str) -> list[Guide]:
+    return sorted(guides, key=lambda guide: title_key(language, guide.text[language]["title"], guide.slug))
+
+
 def redirect_script(redirect: str) -> str:
     # The root is deliberately untracked. Pass the original campaign tags and
     # referring origin to Metrica on the first real pageview of the catalog.
@@ -330,17 +379,20 @@ def redirect_script(redirect: str) -> str:
   """
 
 
-def metrica_script(language: str, base: str, guide: Guide | None, *, redirect: bool) -> str:
+def metrica_script(language: str, base: str, target: Guide | Section | None, *, redirect: bool) -> str:
     if base or redirect:
         return ""
 
     origin = PUBLIC_SITE_URL.rstrip("/")
-    route = "/" + page_route(language, guide)
-    if guide is None:
+    route = "/" + page_route(language, target)
+    if target is None:
         params = {"catalog_page": language}
+    elif isinstance(target, Section):
+        section = "uncategorized" if target.slug == OTHER_SECTION else target.slug
+        params = {"section_page": {section: language}}
     else:
-        section = guide.section.slug if guide.section else "uncategorized"
-        params = {"material_page": {section: {guide.slug: language}}}
+        section = target.section.slug if target.section else "uncategorized"
+        params = {"material_page": {section: {target.slug: language}}}
     settings = {
         "ssr": True,
         "webvisor": False,
@@ -374,14 +426,14 @@ def metrica_script(language: str, base: str, guide: Guide | None, *, redirect: b
 
 
 def page(
-    body: str, language: str, base: str, guide: Guide | None = None,
+    body: str, language: str, base: str, target: Guide | Section | None = None,
     *, stylesheet: str, redirect: str | None = None,
 ) -> str:
     labels = LANGUAGES[language]
     brand = escape(labels["brand"])
     other = "ru" if language == "en" else "en"
-    other_path = page_route(other, guide)
-    metadata = page_metadata(language, guide)
+    other_path = page_route(other, target)
+    metadata = page_metadata(language, target)
     refresh = ""
     if redirect:
         refresh = (
@@ -391,7 +443,7 @@ def page(
             f'  <script id="catalog-redirect">{redirect_script(redirect)}</script>\n'
             f'  <meta http-equiv="refresh" content="0; url={redirect}">\n'
         )
-    analytics = metrica_script(language, base, guide, redirect=redirect is not None)
+    analytics = metrica_script(language, base, target, redirect=redirect is not None)
     analytics_tag = f'  <script id="yandex-metrica">{analytics}</script>\n' if analytics else ""
     return f"""<!doctype html>
 <html lang="{language}" prefix="og: https://ogp.me/ns#">
@@ -423,29 +475,28 @@ def page(
 def catalog_page(guides: list[Guide], language: str, base: str, *, stylesheet: str) -> str:
     labels = LANGUAGES[language]
     title = labels["catalog"]
-    groups: dict[str, tuple[str, list[str]]] = {}
-    for guide in guides:
-        section = guide.section
-        slug = f"section-{section.slug}" if section else "uncategorized"
-        name = section.names[language] if section else labels["uncategorized"]
-        _, cards = groups.setdefault(slug, (name, []))
-        copy = guide.text[language]
-        route = f"{base}/{guide.route(language)}"
-        svg = guide.filename(language, "svg")
-        cards.append(f"""      <li class="guide-card">
+    listings = []
+    for section, members in sorted(
+        published_sections(guides),
+        key=lambda item: (item[0].slug == OTHER_SECTION, item[0].names[language].casefold(), item[0].slug),
+    ):
+        slug = "uncategorized" if section.slug == OTHER_SECTION else f"section-{section.slug}"
+        name = section.names[language]
+        cards = []
+        for guide in members:
+            copy = guide.text[language]
+            route = f"{base}/{guide.route(language)}"
+            svg = guide.filename(language, "svg")
+            cards.append(f"""      <li class="guide-card">
         <img src="{route}{svg}" alt="" loading="lazy">
         <div>
           <h3><a href="{route}">{escape(copy["title"])}</a></h3>
           <p>{escape(copy["description"])}</p>
         </div>
       </li>""")
-    listings = []
-    for slug, (name, cards) in sorted(
-        groups.items(), key=lambda item: (item[0] == "uncategorized", item[1][0].casefold(), item[0])
-    ):
         listing = "\n".join(cards)
         listings.append(f"""    <section class="catalog-section" aria-labelledby="{slug}">
-      <h2 id="{slug}">{escape(name)}</h2>
+      <h2 id="{slug}"><a href="{base}/{section.route(language)}">{escape(name)}</a></h2>
       <ul class="guide-list">
 {listing}
       </ul>
@@ -454,6 +505,40 @@ def catalog_page(guides: list[Guide], language: str, base: str, *, stylesheet: s
     body = f"""    <h1>{title}</h1>
 {catalog}"""
     return page(body, language, base, stylesheet=stylesheet)
+
+
+def section_page(
+    section: Section, guides: list[Guide], language: str, base: str, *, stylesheet: str,
+) -> str:
+    labels = LANGUAGES[language]
+    cards = []
+    for guide in sorted_section_guides(guides, language):
+        copy = guide.text[language]
+        route = f"{base}/{guide.route(language)}"
+        svg = guide.filename(language, "svg")
+        cards.append(f"""      <li>
+        <a class="section-guide-card" href="{route}">
+          <img src="{route}{svg}" alt="" loading="lazy">
+          <div>
+            <h2>{escape(copy["title"])}</h2>
+            <p>{escape(copy["description"])}</p>
+          </div>
+        </a>
+      </li>""")
+    listing = "\n".join(cards)
+    body = f"""    <a class="back" href="{base}/{language}/">{labels["catalog"]}</a>
+    <div class="section-intro">
+      <img class="section-icon" src="{base}/{section.icon_route}" width="88" height="88" alt="">
+      <div>
+        <h1>{escape(section.names[language])}</h1>
+        <p>{escape(section.descriptions[language])}</p>
+        <p class="section-count">{material_count(language, len(guides))}</p>
+      </div>
+    </div>
+    <ul class="section-guide-list">
+{listing}
+    </ul>"""
+    return page(body, language, base, section, stylesheet=stylesheet)
 
 
 def guide_page(
@@ -593,19 +678,26 @@ def catalog_preview_guides(guides: list[Guide]) -> list[Guide]:
     return guides[:3]
 
 
-def build_catalog_preview(guides: list[Guide], language: str, work: Path, destination: Path, env) -> None:
+def build_catalog_preview(
+    guides: list[Guide], language: str, work: Path, destination: Path, env, *, section: Section | None = None,
+) -> None:
     labels = LANGUAGES[language]
-    output = work / "catalog-preview" / language
+    title = section.names[language] if section else labels["catalog"]
+    output = (work / "section-preview" / section.slug / language
+              if section else work / "catalog-preview" / language)
     output.mkdir(parents=True)
+    if section:
+        guides = sorted_section_guides(guides, language)
+    prefix = "../../" if section else ""
     samples = r"\hspace{3mm}".join(
-        rf"\includegraphics[width=32mm,height=37mm,keepaspectratio]{{{guide.slug}/{guide.filename(language, 'pdf')}}}"
+        rf"\includegraphics[width=32mm,height=37mm,keepaspectratio]{{{prefix}{guide.slug}/{guide.filename(language, 'pdf')}}}"
         for guide in catalog_preview_guides(guides)
     )
     source = output / "source.tex"
     layout = (ROOT / "site" / "catalog-preview.tex").read_text(encoding="utf-8")
     source.write_text(
         f'\\newcommand{{\\CatalogBrand}}{{{tex_text(labels["brand"])}}}\n'
-        f'\\newcommand{{\\CatalogTitle}}{{{tex_text(labels["catalog"])}}}\n'
+        f'\\newcommand{{\\CatalogTitle}}{{{tex_text(title)}}}\n'
         f"\\newcommand{{\\CatalogSamples}}{{{samples}}}\n" + layout,
         encoding="utf-8",
     )
@@ -614,11 +706,38 @@ def build_catalog_preview(guides: list[Guide], language: str, work: Path, destin
          "-jobname=preview", f"-output-directory={output}", str(source)],
         cwd=destination, env=env,
     )
-    render_png(output / "preview.pdf", destination / "catalog.png")
+    pdf = output / "preview.pdf"
+    info = command(["pdfinfo", str(pdf)], env=env | {"LC_ALL": "C"})
+    if not re.search(r"^Pages:\s*1\s*$", info, re.MULTILINE):
+        raise ValueError(f"{pdf}: expected a single-page share preview")
+    filename = "section.png" if section else "catalog.png"
+    render_png(pdf, destination / filename)
+
+
+def build_section_icon(section: Section, work: Path, destination: Path, env) -> None:
+    output = work / "section-icon" / section.slug
+    output.mkdir(parents=True)
+    source = output / "source.tex"
+    icon = section.icon.relative_to(ROOT).as_posix()
+    source.write_text(rf"\def\SectionIconSource{{{icon}}}" + "\n"
+                      + (ROOT / "site" / "section-icon.tex").read_text(encoding="utf-8"),
+                      encoding="utf-8")
+    command(
+        ["lualatex", "-halt-on-error", "-interaction=nonstopmode", "-no-shell-escape",
+         "-jobname=icon", f"-output-directory={output}", str(source)],
+        cwd=ROOT, env=env,
+    )
+    command(["pdftocairo", "-svg", str(output / "icon.pdf"), str(destination)])
 
 
 def published_routes(guides: list[Guide]) -> list[str]:
-    return [page_route(language, guide) for language in LANGUAGES for guide in [None, *guides]]
+    if any(guide.slug == "sections" for guide in guides):
+        raise ValueError("material slug 'sections' is reserved for section pages")
+    sections = [section for section, _ in published_sections(guides)]
+    routes = [page_route(language, target) for language in LANGUAGES for target in [None, *guides, *sections]]
+    if len(set(routes)) != len(routes):
+        raise ValueError("colliding published page routes")
+    return routes
 
 
 def robots_txt() -> str:
@@ -636,6 +755,8 @@ def write_crawl_files(site: Path, guides: list[Guide]) -> None:
 
 
 def build(guides: list[Guide], base: str) -> None:
+    published_routes(guides)
+    sections = published_sections(guides)
     cache = BUILD / "texmf-cache"
     cache.mkdir(exist_ok=True)
     env = os.environ | {
@@ -652,6 +773,9 @@ def build(guides: list[Guide], base: str) -> None:
         css_path = stylesheet.versioned_path(sha256(css).hexdigest())
         (site / css_path).write_bytes(css)
         stylesheet_href = stylesheet_url(site, base)
+        (site / "assets" / "section-icons").mkdir()
+        for section, _ in sections:
+            build_section_icon(section, work, site / section.icon_route, env)
 
         for language in LANGUAGES:
             catalog = site / language / "index.html"
@@ -665,6 +789,12 @@ def build(guides: list[Guide], base: str) -> None:
                 html = guide_page(guide, language, base, related, stylesheet=stylesheet_href)
                 (destination / "index.html").write_text(html, encoding="utf-8")
             build_catalog_preview(guides, language, work, catalog.parent, env)
+            for section, members in sections:
+                destination = site / section.route(language)
+                destination.mkdir(parents=True)
+                html = section_page(section, members, language, base, stylesheet=stylesheet_href)
+                (destination / "index.html").write_text(html, encoding="utf-8")
+                build_catalog_preview(members, language, work, destination, env, section=section)
         english_catalog = f"{base}/en/"
         root = page(
             f'    <p><a href="{english_catalog}">Continue to the English catalog</a></p>',
@@ -706,6 +836,7 @@ class PageLinks:
             raise ValueError(f"{path}: invalid HTML: {error}") from error
 
         self.language = document.get("lang")
+        self.main = document.find("body/main")
         self.hrefs = set()
         self.images = set()
         self.refreshes = []
@@ -830,10 +961,11 @@ def check_png(path: Path) -> None:
 
 
 def check_seo(
-    site: Path, path: Path, links: PageLinks, language: str, guide: Guide | None, *, redirect: bool,
+    site: Path, path: Path, links: PageLinks, language: str, target: Guide | Section | None, *, redirect: bool,
 ) -> None:
     labels = LANGUAGES[language]
-    title = guide.text[language]["title"] if guide else labels["catalog"]
+    copy = page_copy(language, target)
+    title = copy["title"]
     title = f'{title} · {labels["brand"]}'
     if links.titles != [title]:
         raise ValueError(f"{path}: expected localized document title {title!r}")
@@ -850,7 +982,7 @@ def check_seo(
             raise ValueError(f"{path}: unexpected SEO metadata on redirect page")
         return
 
-    description = guide.text[language]["description"] if guide else labels["catalog_description"]
+    description = copy["description"]
     if links.descriptions != [description]:
         raise ValueError(f"{path}: invalid localized meta description")
     suffix = route.split("/", 1)[1]
@@ -858,10 +990,10 @@ def check_seo(
     if Counter(links.alternates) != Counter(alternates):
         raise ValueError(f"{path}: invalid alternate language URLs")
     other = "ru" if language == "en" else "en"
-    preview = guide.filename(language, "png") if guide else "catalog.png"
+    preview = Path(preview_route(language, target)).name
     open_graph = {
         "og:title": title,
-        "og:type": "article" if guide else "website",
+        "og:type": "article" if isinstance(target, Guide) else "website",
         "og:description": description,
         "og:url": canonical,
         "og:site_name": labels["brand"],
@@ -869,7 +1001,7 @@ def check_seo(
         "og:locale:alternate": LANGUAGES[other]["og_locale"],
         "og:image": canonical + preview,
         "og:image:type": "image/png",
-        "og:image:alt": guide.text[language]["alt"] if guide else labels["catalog_preview_alt"],
+        "og:image:alt": copy["alt"],
     }
     if Counter(links.open_graph) != Counter(open_graph.items()):
         raise ValueError(f"{path}: invalid localized Open Graph metadata")
@@ -882,7 +1014,8 @@ def check_seo(
 
 def check_page(
     site: Path, relative_path: str, language: str, base: str, hrefs: set[str], images: set[str],
-    *, stylesheet: str, language_switch_href: str, guide: Guide | None = None, redirect: str | None = None,
+    *, stylesheet: str, language_switch_href: str, target: Guide | Section | None = None,
+    redirect: str | None = None,
 ) -> PageLinks:
     path = site / relative_path
     links = PageLinks(path.read_text(encoding="utf-8"), path)
@@ -891,11 +1024,11 @@ def check_page(
     expected_refreshes = [f"0; url={redirect}"] if redirect else []
     if links.refreshes != expected_refreshes:
         raise ValueError(f"{path}: invalid meta refresh, expected {expected_refreshes}")
-    check_seo(site, path, links, language, guide, redirect=redirect is not None)
+    check_seo(site, path, links, language, target, redirect=redirect is not None)
     expected_redirect_scripts = [({"id": "catalog-redirect"}, redirect_script(redirect))] if redirect else []
     if links.redirect_scripts != expected_redirect_scripts or (redirect and links.referrer_policies != ["no-referrer"]):
         raise ValueError(f"{path}: invalid catalog redirect attribution")
-    analytics = metrica_script(language, base, guide, redirect=redirect is not None)
+    analytics = metrica_script(language, base, target, redirect=redirect is not None)
     expected_scripts = [({"id": "yandex-metrica"}, analytics)] if analytics else []
     if links.metrica_scripts != expected_scripts or links.metrica_fallback:
         raise ValueError(f"{path}: unexpected or missing Yandex Metrica integration")
@@ -1031,6 +1164,52 @@ def check_artwork(pdf: Path, svg: Path, guide: Guide, language: str) -> None:
         raise ValueError(f"{svg}: expected a nonempty SVG")
 
 
+def check_section_icon(path: Path) -> None:
+    image = ElementTree.parse(path).getroot()
+    namespace = "{http://www.w3.org/2000/svg}"
+    if image.tag != namespace + "svg":
+        raise ValueError(f"{path}: expected an SVG section icon")
+    try:
+        x, y, width, height = map(float, image.get("viewBox", "").replace(",", " ").split())
+    except ValueError as error:
+        raise ValueError(f"{path}: invalid section icon viewBox") from error
+    if not all(map(math.isfinite, (x, y, width, height))) or width <= 0 or height <= 0:
+        raise ValueError(f"{path}: invalid section icon viewBox")
+    if not any(element.tag == namespace + "path" and element.get("d") for element in image.iter()):
+        raise ValueError(f"{path}: expected a nonempty section icon")
+
+
+def element_text(element: ElementTree.Element | None) -> str:
+    return "".join(element.itertext()) if element is not None else ""
+
+
+def check_section_content(
+    path: Path, links: PageLinks, section: Section, guides: list[Guide], language: str, base: str,
+) -> None:
+    if links.main is None:
+        raise ValueError(f"{path}: missing section main content")
+    intro = links.main.find("div[@class='section-intro']")
+    if (intro is None or intro.find("img[@class='section-icon']") is None
+            or intro.find("img[@class='section-icon']").get("src") != f"{base}/{section.icon_route}"
+            or element_text(intro.find("div/h1")) != section.names[language]
+            or element_text(intro.find("div/p")) != section.descriptions[language]
+            or element_text(intro.find("div/p[@class='section-count']")) != material_count(language, len(guides))):
+        raise ValueError(f"{path}: invalid localized section header")
+    listing = links.main.find("ul[@class='section-guide-list']")
+    members = sorted_section_guides(guides, language)
+    if listing is None or len(listing) != len(members):
+        raise ValueError(f"{path}: incorrect section card count")
+    for item, guide in zip(listing, members):
+        card = item.find("a[@class='section-guide-card']")
+        route = f"{base}/{guide.route(language)}"
+        copy = guide.text[language]
+        if (item.tag != "li" or len(item) != 1 or card is None or card.get("href") != route
+                or card.find("img") is None or card.find("img").get("src") != route + guide.filename(language, "svg")
+                or element_text(card.find("div/h2")) != copy["title"]
+                or element_text(card.find("div/p")) != copy["description"]):
+            raise ValueError(f"{path}: invalid or out-of-order section card for {guide.slug}")
+
+
 def check_crawl_files(site: Path, pages: dict[str, PageLinks]) -> None:
     path = site / "sitemap.xml"
     robots = site / "robots.txt"
@@ -1063,7 +1242,7 @@ def check_crawl_files(site: Path, pages: dict[str, PageLinks]) -> None:
                     or Counter(alternate.alternates) != Counter(page.alternates)):
                 raise ValueError(f"{path}: non-reciprocal alternate language URL for {url}: {alternate_url}")
     if Counter(urls) != Counter(canonical_urls):
-        raise ValueError(f"{path}: expected exactly the canonical catalog and guide URLs")
+        raise ValueError(f"{path}: expected exactly the canonical catalog, section and guide URLs")
     if robots.read_text(encoding="utf-8").splitlines() != [
         "User-agent: *", "Disallow:", "", f"Sitemap: {PUBLIC_SITE_URL}sitemap.xml",
     ]:
@@ -1078,6 +1257,15 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
     unexpected_pages = actual_pages - expected_pages
     if unexpected_pages:
         raise ValueError(f"{site}: unexpected HTML pages: {', '.join(sorted(unexpected_pages))}")
+    missing_pages = expected_pages - actual_pages
+    if missing_pages:
+        raise ValueError(f"{site}: missing HTML pages: {', '.join(sorted(missing_pages))}")
+    sections = published_sections(guides)
+    for section, _ in sections:
+        icon = site / section.icon_route
+        if not icon.is_file() or not icon.resolve().is_relative_to(site.resolve()):
+            raise ValueError(f"{icon}: missing or invalid section icon file")
+        check_section_icon(icon)
     english_catalog = f"{base}/en/"
     stylesheet = stylesheet_url(site, base)
     check_page(
@@ -1107,14 +1295,36 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
                 {f"{base}/{svg}"},
                 stylesheet=stylesheet,
                 language_switch_href=f"{base}/{guide.route(other)}",
-                guide=guide,
+                target=guide,
             )
             check_artwork(site / pdf, site / svg, guide, language)
+        section_headings = set()
+        for section, members in sections:
+            route = section.route(language)
+            catalog_links.add(f"{base}/{route}")
+            section_headings.add((f"{base}/{route}", section.names[language]))
+            section_links = {f"{base}/{language}/", f"{base}/{section.route(other)}"}
+            section_links.update(f"{base}/{guide.route(language)}" for guide in members)
+            section_previews = {f"{base}/{section.icon_route}"}
+            section_previews.update(
+                f"{base}/{guide.route(language)}{guide.filename(language, 'svg')}" for guide in members
+            )
+            path = f"{route}index.html"
+            links = check_page(site, path, language, base, section_links, section_previews,
+                               stylesheet=stylesheet, language_switch_href=f"{base}/{section.route(other)}",
+                               target=section)
+            check_section_content(site / path, links, section, members, language, base)
+            pages[public_url(route)] = links
         pages[f"{PUBLIC_SITE_URL}{language}/"] = check_page(
             site, f"{language}/index.html", language, base,
             catalog_links, catalog_previews,
             stylesheet=stylesheet, language_switch_href=f"{base}/{other}/",
         )
+        catalog = pages[f"{PUBLIC_SITE_URL}{language}/"].main
+        headings = ({(link.get("href"), element_text(link)) for link in catalog.findall("section/h2/a")}
+                    if catalog is not None else set())
+        if headings != section_headings:
+            raise ValueError(f"{site / language}: invalid catalog section heading links")
     check_crawl_files(site, pages)
 
 

@@ -19,7 +19,7 @@ building, checking and publishing the site.
 ## Repository layout
 
 - [materials/](materials/) — editable guides and input assets.
-- [sections/](sections/) — localized section names and icons.
+- [sections/](sections/) — localized section names, descriptions and icons.
 - [latex/](latex/) — shared guide layouts.
 - [site/](site/) — website styles and catalog artwork.
 - [build-env/](build-env/) — versioned build environment recipe and image reference.

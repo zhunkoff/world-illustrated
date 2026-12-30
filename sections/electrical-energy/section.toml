@@ -1,5 +1,7 @@
 [en]
 name = "Electrical engineering and energy"
+description = "Illustrated guides to electrical systems, safety, and energy."
 
 [ru]
 name = "Электротехника и энергетика"
+description = "Визуальные справочники по электрическим системам, электробезопасности и энергетике."

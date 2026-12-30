@@ -10,11 +10,19 @@
 \definecolor{accent}{HTML}{176658}
 \pagecolor{paper}
 \pagestyle{empty}
+\newsavebox{\CatalogTitleBox}
 
 \begin{document}
 \sffamily\centering
 {\color{ink}\fontsize{15}{17}\selectfont\bfseries\CatalogBrand\par}
-{\color{accent}\fontsize{10}{12}\selectfont\CatalogTitle\par}
+% A title may wrap, but reserve enough vertical space for the guide previews.
+\sbox{\CatalogTitleBox}{\parbox{\linewidth}{\centering
+  \color{accent}\fontsize{10}{12}\selectfont\CatalogTitle}}
+\ifdim\dimexpr\ht\CatalogTitleBox+\dp\CatalogTitleBox\relax>19pt
+  \noindent\resizebox*{!}{19pt}{\usebox{\CatalogTitleBox}}\par
+\else
+  {\color{accent}\fontsize{10}{12}\selectfont\CatalogTitle\par}
+\fi
 \vspace{2mm}
 \noindent\makebox[\linewidth][c]{\CatalogSamples}\par
 \end{document}

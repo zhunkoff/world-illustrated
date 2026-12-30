@@ -125,13 +125,18 @@ def check_reproducibility() -> None:
         css_inventory = inventory(css)
         check_css_changes(reference, css, baseline, css_inventory)
 
-        sample = site.catalog_preview_guides(site.read_guides())[0]
+        guides = site.read_guides()
+        sample = site.catalog_preview_guides(guides)[0]
         material = clean_build(work / "changed-material", "/",
                                lambda directory: edit_material(directory, sample.slug))
         expected = {sample.route(language) + sample.filename(language, extension)
                     for language in site.LANGUAGES for extension in ("pdf", "svg", "png")}
         # This sample appears in the shared catalog preview in both languages.
         expected.update(f"{language}/catalog.png" for language in site.LANGUAGES)
+        for section, members in site.published_sections(guides):
+            for language in site.LANGUAGES:
+                if sample in site.catalog_preview_guides(site.sorted_section_guides(members, language)):
+                    expected.add(site.preview_route(language, section))
         require_changes(baseline, inventory(material), expected, "Single material change")
         for language in site.LANGUAGES:
             name = sample.route(language) + sample.filename(language, "pdf")
