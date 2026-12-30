@@ -52,8 +52,8 @@ LANGUAGES = {
         "sections": "Sections",
         "home": "Home",
         "breadcrumbs": "Breadcrumbs",
-        "catalog": "Guides",
-        "catalog_description": "Explore illustrated guides across disciplines, with online infographics and printable A4 PDFs in English.",
+        "catalog": "Guides by topic",
+        "catalog_description": "An open educational collection of illustrated guides across disciplines in English. Browse by topic, read online or download printable A4 PDFs.",
         "catalog_preview_alt": "Examples of illustrated guides from The World, Illustrated",
         "og_locale": "en_US",
         "section_preview_alt": "Examples of illustrated guides in the section",
@@ -70,8 +70,8 @@ LANGUAGES = {
         "sections": "Разделы",
         "home": "Главная",
         "breadcrumbs": "Хлебные крошки",
-        "catalog": "Справочники",
-        "catalog_description": "Визуальные справочники по разным областям знаний: инфографика для просмотра онлайн и PDF формата A4 для печати на русском языке.",
+        "catalog": "Справочники по темам",
+        "catalog_description": "Открытая образовательная коллекция визуальных справочников по разным областям знаний на русском языке. Выбирайте раздел, изучайте материалы онлайн или скачивайте PDF формата A4 для печати.",
         "catalog_preview_alt": "Примеры справочников проекта «Мир в иллюстрациях»",
         "og_locale": "ru_RU",
         "section_preview_alt": "Примеры справочников из раздела",
@@ -99,6 +99,10 @@ class Section:
     @property
     def icon_route(self) -> str:
         return f"assets/section-icons/{self.slug}.svg"
+
+    @property
+    def catalog_anchor(self) -> str:
+        return "uncategorized" if self.slug == OTHER_SECTION else f"section-{self.slug}"
 
 
 @dataclass(frozen=True)
@@ -567,35 +571,25 @@ def page(
 
 def catalog_page(groups: list[tuple[Section, list[Guide]]], language: str, base: str, *, stylesheet: str) -> str:
     labels = LANGUAGES[language]
-    title = labels["catalog"]
-    listings = []
-    for section, members in sorted(
-        groups, key=lambda item: section_sort_key(item[0], language),
-    ):
-        slug = "uncategorized" if section.slug == OTHER_SECTION else f"section-{section.slug}"
-        name = section.names[language]
-        cards = []
-        for guide in members:
-            copy = guide.text[language]
-            route = f"{base}/{guide.route(language)}"
-            svg = guide.filename(language, "svg")
-            cards.append(f"""      <li class="guide-card">
-        <img src="{route}{svg}" alt="" loading="lazy">
-        <div>
-          <h3><a href="{route}">{escape(copy["title"])}</a></h3>
-          <p>{escape(copy["description"])}</p>
-        </div>
+    cards = []
+    for section, members in sorted(groups, key=lambda item: section_sort_key(item[0], language)):
+        cards.append(f"""      <li>
+        <a class="section-card" href="{base}/{section.route(language)}">
+          <img src="{base}/{section.icon_route}" width="48" height="48" alt="">
+          <div>
+            <h2 id="{section.catalog_anchor}">{escape(section.names[language])}</h2>
+            <p class="section-card-count">{material_count(language, len(members))}</p>
+          </div>
+        </a>
       </li>""")
-        listing = "\n".join(cards)
-        listings.append(f"""    <section class="catalog-section" aria-labelledby="{slug}">
-      <h2 id="{slug}"><a href="{base}/{section.route(language)}">{escape(name)}</a></h2>
-      <ul class="guide-list">
+    listing = "\n".join(cards)
+    body = f"""    <div class="catalog-intro">
+      <h1>{escape(labels["catalog"])}</h1>
+      <p>{escape(labels["catalog_description"])}</p>
+    </div>
+    <ul class="section-catalog">
 {listing}
-      </ul>
-    </section>""")
-    catalog = "\n".join(listings)
-    body = f"""    <h1>{title}</h1>
-{catalog}"""
+    </ul>"""
     return page(body, language, base, stylesheet=stylesheet, sections=[section for section, _ in groups])
 
 
@@ -1386,6 +1380,38 @@ def check_navigation(
         raise ValueError(f"{path}: invalid shared footer attribution")
 
 
+def check_catalog_content(
+    path: Path, links: PageLinks, groups: list[tuple[Section, list[Guide]]], language: str, base: str,
+) -> None:
+    labels = LANGUAGES[language]
+    main = links.main
+    intro = main.find("div[@class='catalog-intro']") if main is not None else None
+    listing = main.find("ul[@class='section-catalog']") if main is not None else None
+    title = intro.find("h1") if intro is not None else None
+    description = intro.find("p") if intro is not None else None
+    if (intro is None or listing is None or list(main) != [intro, listing]
+            or list(intro) != [title, description] or element_text(title) != labels["catalog"]
+            or element_text(description) != labels["catalog_description"]):
+        raise ValueError(f"{path}: invalid localized catalog introduction or layout")
+    check_navigation_accessibility(path, main, listing, *intro.iter())
+    anchors = Counter(element.get("id") for element in links.document.iter() if element.get("id") is not None)
+    ordered = sorted(groups, key=lambda item: section_sort_key(item[0], language))
+    if len(listing) != len(ordered):
+        raise ValueError(f"{path}: incorrect catalog section card count")
+    for item, (section, members) in zip(listing, ordered):
+        card = item.find("a[@class='section-card']")
+        icon = card.find("img") if card is not None else None
+        heading = card.find("div/h2") if card is not None else None
+        count = card.find("div/p[@class='section-card-count']") if card is not None else None
+        if (item.tag != "li" or len(item) != 1 or card is None or card.get("href") != f"{base}/{section.route(language)}"
+                or icon is None or icon.attrib != {"src": f"{base}/{section.icon_route}", "width": "48", "height": "48", "alt": ""}
+                or heading is None or element_text(heading) != section.names[language]
+                or heading.get("id") != section.catalog_anchor or anchors[section.catalog_anchor] != 1
+                or element_text(count) != material_count(language, len(members))):
+            raise ValueError(f"{path}: invalid or out-of-order catalog section card for {section.slug}")
+        check_navigation_accessibility(path, item, *card.iter())
+
+
 def check_section_content(
     path: Path, links: PageLinks, section: Section, guides: list[Guide], language: str, base: str,
 ) -> None:
@@ -1481,13 +1507,11 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
     for language in LANGUAGES:
         other = "ru" if language == "en" else "en"
         catalog_links = {f"{base}/{language}/", f"{base}/{other}/"}
-        catalog_previews = set()
+        catalog_previews = {f"{base}/{section.icon_route}" for section in sections}
         for guide in guides:
             route = guide.route(language)
             pdf = route + guide.filename(language, "pdf")
             svg = route + guide.filename(language, "svg")
-            catalog_links.add(f"{base}/{route}")
-            catalog_previews.add(f"{base}/{svg}")
             guide_links = {
                 f"{base}/{language}/", f"{base}/{guide.route(other)}", f"{base}/{pdf}", f"{base}/{svg}",
             }
@@ -1502,11 +1526,9 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
                 target=guide, sections=sections,
             )
             check_artwork(site / pdf, site / svg, guide, language)
-        section_headings = set()
         for section, members in groups:
             route = section.route(language)
             catalog_links.add(f"{base}/{route}")
-            section_headings.add((f"{base}/{route}", section.names[language]))
             section_links = {f"{base}/{language}/", f"{base}/{section.route(other)}"}
             section_links.update(f"{base}/{guide.route(language)}" for guide in members)
             section_previews = {f"{base}/{section.icon_route}"}
@@ -1524,11 +1546,8 @@ def validate(site: Path, guides: list[Guide], base: str) -> None:
             catalog_links, catalog_previews,
             stylesheet=stylesheet, language_switch_href=f"{base}/{other}/", sections=sections,
         )
-        catalog = pages[f"{PUBLIC_SITE_URL}{language}/"].main
-        headings = ({(link.get("href"), element_text(link)) for link in catalog.findall("section/h2/a")}
-                    if catalog is not None else set())
-        if headings != section_headings:
-            raise ValueError(f"{site / language}: invalid catalog section heading links")
+        check_catalog_content(site / language / "index.html", pages[f"{PUBLIC_SITE_URL}{language}/"],
+                              groups, language, base)
     check_crawl_files(site, pages)
 
 

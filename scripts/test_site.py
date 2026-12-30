@@ -480,6 +480,79 @@ class StylesheetTests(unittest.TestCase):
         with patch.object(site, "check_artwork"), self.assertRaisesRegex(ValueError, "hidden or inert"):
             site.validate(self.output, self.guides, "/preview")
 
+    def test_homepage_section_catalog(self):
+        self.guides[0] = replace(self.guides[0], section=None)
+        groups = site.published_sections(self.guides)
+        for base in ("", "/preview"):
+            self.build_site(base, b"body { color: black; }")
+            for language in site.LANGUAGES:
+                with self.subTest(base=base, language=language):
+                    path = self.output / language / "index.html"
+                    original = path.read_text(encoding="utf-8")
+                    links = site.PageLinks(original, path)
+                    cards = links.main.findall("ul[@class='section-catalog']/li/a")
+                    expected = sorted(groups, key=lambda group: (
+                        group[0].slug == "other", group[0].names[language].casefold().replace("ё", "е"),
+                        group[0].slug,
+                    ))
+                    self.assertEqual([card.get("href") for card in cards],
+                                     [f"{base}/{section.route(language)}" for section, _ in expected])
+                    anchors = ["uncategorized" if section.slug == "other" else f"section-{section.slug}"
+                               for section, _ in expected]
+                    self.assertEqual([card.find("div/h2").get("id") for card in cards], anchors)
+                    for card, anchor in zip(cards, anchors):
+                        self.assertEqual([element for element in links.document.iter() if element.get("id") == anchor],
+                                         [card.find("div/h2")])
+                    self.assertEqual(cards[-1].find("div/h2").text,
+                                     "Other guides" if language == "en" else "Другие справочники")
+                    self.assertEqual([card.find("div/p").text for card in cards],
+                                     [site.material_count(language, len(members)) for _, members in expected])
+                    self.assertEqual(links.main.findall(".//a"), cards)
+                    self.assertEqual({image.get("src") for image in links.main.iter("img")},
+                                     {f"{base}/{section.icon_route}" for section, _ in expected})
+
+                    markup = re.findall(r'<li>\s*<a class="section-card".*?</li>', original, re.DOTALL)
+                    first, second = markup[:2]
+                    swapped = original.replace(first, "<!-- first card -->", 1).replace(second, first, 1)
+                    swapped = swapped.replace("<!-- first card -->", second, 1)
+                    for modified in (
+                        original.replace(first, "", 1), original.replace(first, first + first, 1), swapped,
+                        original.replace(first, first.replace('width="48"', 'width="24"'), 1),
+                        original.replace(first, first.replace('class="section-card"',
+                                                              'class="section-card" tabindex="-1"'), 1),
+                        original.replace(first, first.replace(cards[0].find("div/p").text, "999"), 1),
+                        original.replace(first, first.replace(cards[0].get("href"), cards[1].get("href")), 1),
+                        original.replace(first, first.replace(f' id="{anchors[0]}"', ""), 1),
+                        original.replace(first, first.replace(f'id="{anchors[0]}"', f'id="{anchors[1]}"'), 1),
+                        original.replace('<div class="catalog-intro">', f'<div class="catalog-intro" id="{anchors[0]}">', 1),
+                        original.replace('<div class="catalog-intro">', '<div class="catalog-intro" hidden>', 1),
+                    ):
+                        with self.subTest(modified=modified[:100]):
+                            with self.assertRaises(ValueError):
+                                site.check_catalog_content(path, site.PageLinks(modified, path), groups, language, base)
+
+    def test_homepage_intro_visibility(self):
+        groups = site.published_sections(self.guides)
+        for base in ("", "/preview"):
+            self.build_site(base, b"body { color: black; }")
+            for language in site.LANGUAGES:
+                path = self.output / language / "index.html"
+                original = path.read_text(encoding="utf-8")
+                for tag in ("h1", "p"):
+                    for attribute in ("hidden", "inert", 'aria-hidden="true"'):
+                        with self.subTest(base=base, language=language, tag=tag, attribute=attribute):
+                            modified = original.replace(f"<{tag}>", f"<{tag} {attribute}>", 1)
+                            self.assertNotEqual(modified, original)
+                            with self.assertRaisesRegex(ValueError, "hidden or inert"):
+                                site.check_catalog_content(path, site.PageLinks(modified, path), groups, language, base)
+                modified = original.replace('<p>', '<p hidden>', 1)
+                path.write_text(modified, encoding="utf-8")
+                try:
+                    with patch.object(site, "check_artwork"), self.assertRaisesRegex(ValueError, "hidden or inert"):
+                        site.validate(self.output, self.guides, base)
+                finally:
+                    path.write_text(original, encoding="utf-8")
+
     def test_section_content_and_icon_validation(self):
         self.build_site("/preview", b"body { color: black; }")
         section, members = next((section, members) for section, members in site.published_sections(self.guides)

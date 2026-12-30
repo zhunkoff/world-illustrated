@@ -157,6 +157,34 @@ def section_clones(listing, additions, language):
             for slug, template in additions if template in by_slug]
 
 
+def catalog_section_counts(site, language, additions):
+    counts = {}
+    for slug, path in section_catalogs(site)[language].items():
+        listing = read_section_listing(path, language)
+        before = len(listing.cards)
+        counts[slug] = (before, before + len(section_clones(listing, additions, language)))
+    return counts
+
+
+def replace_catalog_section_counts(html, language, counts):
+    seen = set()
+
+    def update(match):
+        slug = match[1].decode()
+        require(slug in counts and slug not in seen, f"Unexpected fixture homepage section: {slug}")
+        seen.add(slug)
+        before, after = counts[slug]
+        require(match[2] == material_count(language, before).encode(),
+                f"Unexpected fixture homepage section count: {slug}")
+        return match[0][:match.start(2) - match.start()] + material_count(language, after).encode()
+
+    pattern = (rb'<a class="section-card" href="/' + language.encode()
+               + rb'/sections/([a-z0-9]+(?:-[a-z0-9]+)*)/">.*?<p class="section-card-count">([^<]*)')
+    html = re.sub(pattern, update, html, flags=re.DOTALL)
+    require(seen == set(counts) and seen, f"Missing fixture homepage section cards: {language}")
+    return html
+
+
 def add_guides_to_sections(site, additions):
     pages = section_catalogs(site)
     if not pages["en"]:
@@ -240,6 +268,43 @@ def verify_annotation(original, path, marker):
     require(valid, f"Unexpected fixture payload: {path}")
 
 
+def expected_homepage_catalog(source, language, additions, original):
+    # Independently derive the counts from section membership and reconstruct
+    # the exact homepage bytes at the source offsets, without the generator's
+    # count calculation or replacement functions.
+    counts = {}
+    for slug, path in section_catalogs(source)[language].items():
+        members = {card.slug for card in read_section_listing(path, language).cards}
+        counts[slug] = (len(members), len(members) + sum(template in members for _, template in additions))
+
+    error = f"Unexpected fixture homepage catalog: {language}"
+    listings = list(re.finditer(rb'<ul class="section-catalog">(.*?)</ul>', original, re.DOTALL))
+    require(len(listings) == 1, error)
+    listing = listings[0]
+    pieces, offset, seen = [], 0, set()
+    previous_card_end = 0
+    for card in re.finditer(rb'<li>\s*<a class="section-card" href="/(en|ru)/sections/([a-z0-9]+(?:-[a-z0-9]+)*)/">'
+                            rb'.*?</a>\s*</li>', listing[1], re.DOTALL):
+        require(not listing[1][previous_card_end:card.start()].strip(), f"{error}: invalid section listing")
+        previous_card_end = card.end()
+        slug = card[2].decode()
+        require(card[1].decode() == language and slug in counts and slug not in seen, f"{error}: {slug}")
+        seen.add(slug)
+        before, after = counts[slug]
+        count_matches = list(re.finditer(rb'<p class="section-card-count">([^<]*)</p>', card[0]))
+        require(len(count_matches) == 1 and count_matches[0][1] == material_count(language, before).encode(),
+                f"{error}: invalid source count for {slug}")
+        count = count_matches[0]
+        card_offset = listing.start(1) + card.start()
+        start = card_offset + count.start(1)
+        pieces.extend((original[offset:start], material_count(language, after).encode()))
+        offset = card_offset + count.end(1)
+    require(seen == set(counts) and seen and not listing[1][previous_card_end:].strip(),
+            f"{error}: invalid or missing section cards")
+    pieces.append(original[offset:])
+    return b"".join(pieces)
+
+
 def verify_added_guides(source, target, additions):
     for language in LANGUAGES:
         for slug, template in additions:
@@ -255,6 +320,11 @@ def verify_added_guides(source, target, additions):
 
         catalog = source / language / "index.html"
         original = catalog.read_bytes()
+        if b'<ul class="section-catalog">' in original:
+            expected = expected_homepage_catalog(source, language, additions, original)
+            require((target / language / "index.html").read_bytes() == expected,
+                    f"Unexpected fixture homepage catalog: {language}")
+            continue
         # Reconstruct the catalog by inserting the expected cards at offsets in
         # the source, without calling the fixture generator or using its output.
         pieces, offset, seen = [], 0, set()
@@ -382,10 +452,15 @@ def add_guides(site, additions):
                     data = data.replace(template.encode(), slug.encode())
                 destination.write_bytes(annotate(data, path.suffix, f"benchmark fixture {language} {slug}"))
             additions_by_template.setdefault(template, []).append(slug)
-        for template, slugs in additions_by_template.items():
-            card, = [card for card in cards if f'/{language}/{template}/' in card]
-            html = html.replace(card, card + "\n" + "\n".join(card.replace(template, slug) for slug in slugs), 1)
-        replace_file(catalog, html.encode())
+        if '<ul class="section-catalog">' in html:
+            counts = catalog_section_counts(site, language, additions)
+            replace_file(catalog, replace_catalog_section_counts(html.encode(), language, counts))
+        else:
+            # Older authenticated artifacts list individual guides on the homepage.
+            for template, slugs in additions_by_template.items():
+                card, = [card for card in cards if f'/{language}/{template}/' in card]
+                html = html.replace(card, card + "\n" + "\n".join(card.replace(template, slug) for slug in slugs), 1)
+            replace_file(catalog, html.encode())
     sitemap = site / "sitemap.xml"
     urls = "".join(f"  <url>\n    <loc>https://{deploy.HOST}/{language}/{slug}/</loc>\n  </url>\n"
                    for slug, _ in additions for language in LANGUAGES)

@@ -286,6 +286,88 @@ class BenchmarkTests(unittest.TestCase):
             benchmark.verify_scenario(self.site, target, self.inventory, benchmark.checksum_inventory(target),
                                       "guide-add", set(self.slugs))
 
+    def add_section_homepages(self):
+        self.add_section_catalogs()
+        for language in benchmark.LANGUAGES:
+            cards = []
+            for slug, path in benchmark.section_catalogs(self.site)[language].items():
+                count = len(benchmark.read_section_listing(path, language).cards)
+                anchor = "uncategorized" if slug == "other" else f"section-{slug}"
+                cards.append(f"""      <li>
+        <a class="section-card" href="/{language}/sections/{slug}/">
+          <img src="/assets/section-icons/{slug}.svg" width="48" height="48" alt="">
+          <div>
+            <h2 id="{anchor}">{slug}</h2>
+            <p class="section-card-count">{benchmark.material_count(language, count)}</p>
+          </div>
+        </a>
+      </li>""")
+            listing = "\n".join(cards)
+            benchmark.replace_file(self.site / language / "index.html",
+                                   (f'<ul class="section-catalog">\n{listing}\n</ul>').encode())
+        self.inventory = benchmark.checksum_inventory(self.site)
+
+    def test_section_homepage_counts_in_added_and_scaled_collections(self):
+        self.add_section_homepages()
+        target = self.root / "added"
+        benchmark.clone_tree(self.site, target)
+        benchmark.add_guides(target, [(benchmark.ADDED_GUIDE, benchmark.GUIDE)])
+        after = benchmark.checksum_inventory(target)
+        for language in benchmark.LANGUAGES:
+            path = target / language / "index.html"
+            html = path.read_text()
+            self.assertIn(f'<p class="section-card-count">{benchmark.material_count(language, 3)}</p>', html)
+            self.assertIn(f'<p class="section-card-count">{benchmark.material_count(language, 13)}</p>', html)
+        added = benchmark.verify_scenario(self.site, target, self.inventory, after, "guide-add", set(self.slugs))
+        deleted = benchmark.verify_scenario(target, self.site, after, self.inventory, "guide-delete", set(self.slugs))
+        self.assertEqual(added["changed"], deleted["changed"])
+        path = target / "ru/index.html"
+        original = path.read_bytes()
+        path.write_bytes(original.replace(b'3 ', b'99 ', 1))
+        with self.assertRaisesRegex(ValueError, "Unexpected fixture homepage catalog"):
+            benchmark.verify_scenario(self.site, target, self.inventory, benchmark.checksum_inventory(target),
+                                      "guide-add", set(self.slugs))
+        scaled = self.root / "scaled"
+        benchmark.clone_tree(self.site, scaled)
+        templates = sorted(self.slugs)
+        benchmark.add_guides(scaled, [("benchmark-0000", templates[0]), ("benchmark-0001", templates[1])])
+        benchmark.verify_scaled_collection(self.site, scaled, self.inventory,
+                                          benchmark.checksum_inventory(scaled), templates, 17)
+
+    def test_homepage_verifier_rejects_generator_errors_independently(self):
+        self.add_section_homepages()
+        calculate = benchmark.catalog_section_counts
+        replace_counts = benchmark.replace_catalog_section_counts
+
+        def overcount(counts):
+            return {slug: (before, after + (after > before)) for slug, (before, after) in counts.items()}
+
+        def incorrect_calculation(root, language, additions):
+            return overcount(calculate(root, language, additions))
+
+        def incorrect_replacement(html, language, counts):
+            return replace_counts(html, language, overcount(counts))
+
+        def incorrect_markup(html, language, counts):
+            return replace_counts(html, language, counts).replace(b">physics-measurement</h2>",
+                                                                  b">wrong section name</h2>")
+
+        faults = (
+            ("catalog_section_counts", incorrect_calculation, b'<p class="section-card-count">4 guides</p>'),
+            ("replace_catalog_section_counts", incorrect_replacement, b'<p class="section-card-count">4 guides</p>'),
+            ("replace_catalog_section_counts", incorrect_markup, b">wrong section name</h2>"),
+        )
+        for index, (helper, fault, wrong_markup) in enumerate(faults):
+            with self.subTest(fault=fault.__name__):
+                target = self.root / f"fault-{index}"
+                benchmark.clone_tree(self.site, target)
+                with patch.object(benchmark, helper, side_effect=fault):
+                    benchmark.add_guides(target, [(benchmark.ADDED_GUIDE, benchmark.GUIDE)])
+                    self.assertIn(wrong_markup, (target / "en/index.html").read_bytes())
+                    after = benchmark.checksum_inventory(target)
+                    with self.assertRaisesRegex(ValueError, "Unexpected fixture homepage catalog"):
+                        benchmark.verify_scenario(self.site, target, self.inventory, after, "guide-add", set(self.slugs))
+
     def test_scaled_collection_checks_section_counts_and_card_order(self):
         self.add_section_catalogs()
         target = self.root / "scaled"
