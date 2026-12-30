@@ -30,7 +30,9 @@ class MaterialMetadataTests(unittest.TestCase):
         self.source = self.root / "materials" / "example"
         self.source.mkdir(parents=True)
         (self.source / "guide.tex").write_text("", encoding="utf-8")
-        self.metadata = f'''[en]
+        self.metadata = f'''publication_date = 2026-12-24
+
+[en]
 pdf_document_id = "{DOCUMENTS['en']}"
 title = "Example"
 description = "An example guide"
@@ -78,18 +80,76 @@ ru = "Пример источника"
         with self.assertRaisesRegex(ValueError, "duplicate pdf_document_id"):
             self.read(self.metadata)
 
-    def test_optional_dates_must_be_calendar_dates_and_ordered(self):
-        guide = self.read('publication_date = 2026-12-24\nupdate_date = "2026-12-25"\n' + self.metadata)
+    def test_artwork_orientation_matches_guide_metadata(self):
+        guide = self.read(self.metadata)
+        svg = self.source / "preview.svg"
+        portrait = ("595.276", "841.89")
+        landscape = ("841.89", "595.276")
+        for page_size, rotation, is_landscape in (
+            (portrait, 0, False), (portrait, 180, False),
+            (portrait, 90, True), (portrait, 270, True),
+            (landscape, 0, True), (landscape, 180, True),
+            (landscape, 90, False), (landscape, 270, False),
+        ):
+            width, height = landscape if is_landscape else portrait
+            svg.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
+                           '<path d="M0 0L1 1"/></svg>', encoding="utf-8")
+            info = f"Pages: 1\nPage size: {page_size[0]} x {page_size[1]} pts (A4)\nPage rot: {rotation}\n"
+            with (self.subTest(page_size=page_size, rotation=rotation),
+                  patch.object(site, "command", return_value=info), patch.object(site, "check_pdf_metadata")):
+                site.check_artwork(Path("example.pdf"), svg, replace(guide, landscape=is_landscape), "en")
+                with self.assertRaisesRegex(ValueError, "orientation must match landscape"):
+                    site.check_artwork(Path("example.pdf"), svg, replace(guide, landscape=not is_landscape), "en")
+
+    def test_artwork_preview_ratio_matches_card(self):
+        guide = self.read(self.metadata)
+        svg = self.source / "preview.svg"
+        with (patch.object(site, "command", return_value="Pages: 1\nPage size: 595.276 x 841.89 pts (A4)\nPage rot: 0\n"),
+              patch.object(site, "check_pdf_metadata")):
+            for width, height in (("595.276", "841.89"), ("595.276pt", "841.89pt"), ("210mm", "29.7cm")):
+                with self.subTest(width=width, height=height):
+                    svg.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
+                                   '<path d="M0 0L1 1"/></svg>', encoding="utf-8")
+                    site.check_artwork(Path("example.pdf"), svg, guide, "en")
+            for width, height, error in (
+                ("841.89", "595.276", "SVG aspect ratio"),
+                ("595.276px", "841.89pt", "SVG aspect ratio"),
+                ("595.276", "0", "invalid SVG intrinsic dimensions"),
+                ("1e999", "841.89", "invalid SVG intrinsic dimensions"),
+                ("", "841.89", "invalid SVG intrinsic dimensions"),
+            ):
+                with self.subTest(width=width, height=height):
+                    svg.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
+                                   '<path d="M0 0L1 1"/></svg>', encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, error):
+                        site.check_artwork(Path("example.pdf"), svg, guide, "en")
+
+    def test_artwork_rejects_invalid_page_rotation(self):
+        guide = self.read(self.metadata)
+        for rotation in ("", "Page rot: 45\n"):
+            info = "Pages: 1\nPage size: 595.276 x 841.89 pts (A4)\n" + rotation
+            with (self.subTest(rotation=rotation), patch.object(site, "command", return_value=info),
+                  self.assertRaisesRegex(ValueError, "page rotation in multiples of 90 degrees")):
+                site.check_artwork(Path("example.pdf"), Path("example.svg"), guide, "en")
+
+    def test_publication_date_is_required_and_dates_must_be_calendar_dates_and_ordered(self):
+        metadata = self.metadata.removeprefix("publication_date = 2026-12-24\n")
+        guide = self.read('publication_date = "2026-12-24"\nupdate_date = "2026-12-25"\n' + metadata)
         self.assertEqual(guide.publication_date, PUBLICATION)
         self.assertEqual(guide.update_date, UPDATE)
         for fields, error in (
+            ("", "publication_date is required"),
             ('publication_date = "2026-02-30"\n', "publication_date"),
+            ('publication_date = "2026-2-04"\n', "publication_date"),
+            ('publication_date = true\n', "publication_date"),
+            ('[extra]\npublication_date = 2026-12-24\n', "publication_date is required"),
+            ('publication_date = 2026-12-24\nupdate_date = "2026-02-30"\n', "update_date"),
             ('publication_date = 2026-12-24T12:00:00Z\n', "publication_date"),
             ('publication_date = "20261224"\n', "publication_date"),
             ('publication_date = 2026-12-25\nupdate_date = 2026-12-24\n', "update_date must be on or after"),
         ):
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, error):
-                self.read(fields + self.metadata)
+                self.read(fields + metadata)
 
 
 class PdfMetadataTests(unittest.TestCase):
@@ -154,6 +214,20 @@ Example
         with self.assertRaisesRegex(ValueError, "PDF Info dates"):
             self.validate(pdf, self.guide)
         self.validate(pdf, replace(self.guide, publication_date=PUBLICATION))
+
+    def test_rotated_a4_pdfs_have_matching_landscape_previews(self):
+        guide = replace(self.guide, landscape=True, publication_date=PUBLICATION)
+        for rotation in (90, 270):
+            with self.subTest(rotation=rotation):
+                extra = rf"\ExplSyntaxOn\pdfmanagement_add:nnn{{Page}}{{Rotate}}{{{rotation}}}\ExplSyntaxOff"
+                pdf = self.compile(guide, f"rotated-{rotation}", extra)
+                svg = pdf.with_suffix(".svg")
+                site.command(["pdftocairo", "-svg", str(pdf), str(svg)])
+                info = site.command(["pdfinfo", "-enc", "UTF-8", str(pdf)], env={**os.environ, "LC_ALL": "C"})
+                self.assertRegex(info, rf"(?m)^Page rot:\s*{rotation}$")
+                site.check_artwork(pdf, svg, guide, "en")
+                with self.assertRaisesRegex(ValueError, "orientation must match landscape"):
+                    site.check_artwork(pdf, svg, replace(guide, landscape=False), "en")
 
     def test_rejects_wrong_catalog_language_with_correct_xmp_language(self):
         pdf = self.compile(self.guide, "wrong-language",

@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 from dataclasses import replace
+from datetime import date
 from hashlib import sha256, sha384, sha512
 import json
 import os
@@ -507,8 +508,9 @@ class StylesheetTests(unittest.TestCase):
                                      "Other guides" if language == "en" else "Другие справочники")
                     self.assertEqual([card.find("div/p").text for card in cards],
                                      [site.material_count(language, len(members)) for _, members in expected])
-                    self.assertEqual(links.main.findall(".//a"), cards)
-                    self.assertEqual({image.get("src") for image in links.main.iter("img")},
+                    section_listing = links.main.find("ul[@class='section-catalog']")
+                    self.assertEqual(section_listing.findall(".//a"), cards)
+                    self.assertEqual({image.get("src") for image in section_listing.iter("img")},
                                      {f"{base}/{section.icon_route}" for section, _ in expected})
 
                     markup = re.findall(r'<li>\s*<a class="section-card".*?</li>', original, re.DOTALL)
@@ -530,6 +532,67 @@ class StylesheetTests(unittest.TestCase):
                         with self.subTest(modified=modified[:100]):
                             with self.assertRaises(ValueError):
                                 site.check_catalog_content(path, site.PageLinks(modified, path), groups, language, base)
+
+    def test_recently_published_cards_are_localized_and_validated(self):
+        # Distinct dates, ties crossing the fourth-place cutoff, and update dates
+        # that must have no effect on the publication order.
+        publication = date(2026, 12, 24)
+        slugs = ("zulu", "bravo", "echo", "alpha", "charlie", "newest")
+        self.guides = [replace(guide, directory=Path(slug), publication_date=publication,
+                               update_date=date(2027, 1, 1), related=None, landscape=False)
+                       for guide, slug in zip(self.guides, slugs)]
+        self.guides[-1] = replace(self.guides[-1], publication_date=date(2026, 12, 25), landscape=True)
+        expected = [self.guides[i] for i in (5, 3, 1, 4)]
+        groups = site.published_sections(self.guides)
+        for base in ("", "/preview"):
+            self.build_site(base, b"body { color: black; }")
+            for language in site.LANGUAGES:
+                with self.subTest(base=base, language=language):
+                    path = self.output / language / "index.html"
+                    original = path.read_text(encoding="utf-8")
+                    links = site.PageLinks(original, path)
+                    recent = links.main.find("section[@class='recently-published']")
+                    self.assertEqual(list(links.main)[-1], recent)
+                    self.assertEqual(recent.find("h2").text,
+                                     "Recently published" if language == "en" else "Новые материалы")
+                    cards = recent.findall("ul/li/a")
+                    self.assertEqual([card.get("href") for card in cards],
+                                     [f"{base}/{guide.route(language)}" for guide in expected])
+                    self.assertEqual([card.find("div/h3").text for card in cards],
+                                     [guide.text[language]["title"] for guide in expected])
+                    self.assertEqual([card.find("div/p").text for card in cards],
+                                     [guide.text[language]["description"] for guide in expected])
+                    self.assertEqual([card.find("img").get("src") for card in cards],
+                                     [f"{base}/{guide.route(language)}{guide.filename(language, 'svg')}"
+                                      for guide in expected])
+                    self.assertEqual([(card.find("img").get("width"), card.find("img").get("height"))
+                                      for card in cards],
+                                     [("297", "210"), ("210", "297"), ("210", "297"), ("210", "297")])
+                    markup = re.findall(r'<li>\s*<a class="section-guide-card".*?</li>', original, re.DOTALL)
+                    first, second = markup[:2]
+                    swapped = original.replace(first, "<!-- first card -->", 1).replace(second, first, 1)
+                    swapped = swapped.replace("<!-- first card -->", second, 1)
+                    other = "ru" if language == "en" else "en"
+                    for modified in (
+                        original.replace(first, "", 1), original.replace(first, first + first, 1), swapped,
+                        original.replace(first, first.replace(cards[0].get("href"),
+                                                               f"{base}/{expected[0].route(other)}"), 1),
+                        original.replace(first, first.replace(cards[0].find("img").get("src"),
+                                                               cards[1].find("img").get("src")), 1),
+                        original.replace(first, first.replace('<h3>', '<h3 hidden>'), 1),
+                        original.replace('<section class="recently-published">',
+                                         '<section class="recently-published" hidden>', 1),
+                        original.replace(first, first.replace(' width="297"', ''), 1),
+                        original.replace(first, first.replace(' height="210"', ''), 1),
+                        original.replace(first, first.replace('width="297" height="210"',
+                                                               'width="210" height="297"'), 1),
+                        original.replace(second, second.replace('width="210" height="297"',
+                                                                 'width="297" height="210"'), 1),
+                        original.replace(second, second.replace('height="297"', 'height="0"'), 1),
+                    ):
+                        self.assertNotEqual(modified, original)
+                        with self.assertRaises(ValueError):
+                            site.check_catalog_content(path, site.PageLinks(modified, path), groups, language, base)
 
     def test_homepage_intro_visibility(self):
         groups = site.published_sections(self.guides)
@@ -556,16 +619,32 @@ class StylesheetTests(unittest.TestCase):
     def test_section_content_and_icon_validation(self):
         self.build_site("/preview", b"body { color: black; }")
         section, members = next((section, members) for section, members in site.published_sections(self.guides)
-                                if len(members) > 1)
+                                if any(guide.landscape for guide in members)
+                                and any(not guide.landscape for guide in members))
         path = self.output / section.route("ru") / "index.html"
         original = path.read_text(encoding="utf-8")
+        links = site.PageLinks(original, path)
+        images = links.main.findall("ul[@class='section-guide-list']/li/a/img")
+        for guide, image in zip(site.sorted_section_guides(members, "ru"), images):
+            expected = ("297", "210") if guide.landscape else ("210", "297")
+            self.assertEqual((image.get("width"), image.get("height")), expected)
         cards = re.findall(r"<li>\s*<a class=\"section-guide-card\".*?</li>", original, re.DOTALL)
         self.assertEqual(len(cards), len(members))
+        self.assertEqual(len(images), len(members))
+        landscape_card = next(card for card in cards if 'width="297" height="210"' in card)
+        portrait_card = next(card for card in cards if 'width="210" height="297"' in card)
         placeholder = "<!-- first card -->"
         swapped = original.replace(cards[0], placeholder, 1).replace(cards[1], cards[0], 1)
         swapped = swapped.replace(placeholder, cards[1], 1)
         for html in (original.replace(site.material_count("ru", len(members)), "999 справочников"),
-                     swapped):
+                     swapped,
+                     original.replace(landscape_card, landscape_card.replace(' width="297"', ''), 1),
+                     original.replace(portrait_card, portrait_card.replace(' height="297"', ''), 1),
+                     original.replace(landscape_card, landscape_card.replace('width="297" height="210"',
+                                                                             'width="210" height="297"'), 1),
+                     original.replace(portrait_card, portrait_card.replace('width="210" height="297"',
+                                                                           'width="297" height="210"'), 1)):
+            self.assertNotEqual(html, original)
             with self.subTest(html=html[:100]):
                 path.write_text(html, encoding="utf-8")
                 with patch.object(site, "check_artwork"), self.assertRaisesRegex(ValueError, "invalid.*section"):
@@ -722,6 +801,18 @@ class StylesheetTests(unittest.TestCase):
 
 
 class SectionTests(unittest.TestCase):
+    def test_recent_publication_selection_updates_automatically(self):
+        guide = site.read_guides()[0]
+        first = replace(guide, directory=Path("first"), publication_date=date(2026, 12, 24),
+                        update_date=date(2026, 12, 30))
+        second = replace(guide, directory=Path("second"), publication_date=date(2026, 12, 25))
+        newest = replace(guide, directory=Path("newest"), publication_date=date(2026, 12, 26))
+        self.assertEqual(site.recently_published_guides([first]), [first])
+        self.assertEqual(site.recently_published_guides([first, second]), [second, first])
+        self.assertEqual(site.recently_published_guides([first, second, newest]), [newest, second, first])
+        self.assertEqual(site.recently_published_guides([]), [])
+
+
     def test_only_sections_with_members_have_routes(self):
         guides = site.read_guides()
         guide = next(guide for guide in guides if guide.section is not None)
