@@ -4,8 +4,10 @@ from base64 import b64encode
 from dataclasses import replace
 from hashlib import sha256, sha384, sha512
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import tempfile
 import unittest
@@ -31,8 +33,9 @@ class SeoValidationTests(unittest.TestCase):
             "en": UUID("5eeddc63-830e-4e94-8370-554c309f1065"),
             "ru": UUID("156ecfeb-b859-418a-ae85-b7ba3c71395b"),
         })
+        self.section = site.published_sections([self.guide])[0][0]
         for language in site.LANGUAGES:
-            for guide in (None, self.guide):
+            for guide in (None, self.guide, self.section):
                 path = self.page_path(language, guide)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(self.html(language, guide), encoding="utf-8")
@@ -56,7 +59,7 @@ class SeoValidationTests(unittest.TestCase):
     def checked_pages(self):
         pages = {}
         for language in site.LANGUAGES:
-            for guide in (None, self.guide):
+            for guide in (None, self.guide, self.section):
                 path = self.page_path(language, guide)
                 pages[site.public_url(site.page_route(language, guide))] = self.validate_html(
                     language, guide, path.read_text(encoding="utf-8"),
@@ -68,6 +71,7 @@ class SeoValidationTests(unittest.TestCase):
         self.assertEqual(set(pages), {
             "https://world-illustrated.com/en/", "https://world-illustrated.com/ru/",
             "https://world-illustrated.com/en/example/", "https://world-illustrated.com/ru/example/",
+            "https://world-illustrated.com/en/sections/other/", "https://world-illustrated.com/ru/sections/other/",
         })
         site.check_crawl_files(self.output, pages)
         self.validate_html("ru", self.guide, site.page(
@@ -101,7 +105,7 @@ class SeoValidationTests(unittest.TestCase):
         ):
             with self.subTest(sitemap=markup):
                 sitemap.write_text(markup, encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "expected exactly the canonical catalog and guide URLs"):
+                with self.assertRaisesRegex(ValueError, "expected exactly the canonical catalog, section and guide URLs"):
                     site.check_crawl_files(self.output, pages)
 
     def test_crawl_files_reject_non_reciprocal_parsed_links(self):
@@ -303,6 +307,23 @@ class MetricaTests(unittest.TestCase):
             self.assertEqual(len(links.redirect_scripts), 1)
             self.assertEqual(links.refreshes, [f"0; url={base}/en/"])
 
+    def test_section_analytics_use_stable_identifiers_and_localized_routes(self):
+        guides = site.read_guides()
+        guides.append(replace(guides[0], section=None, directory=Path("uncategorized-example")))
+        for section, members in site.published_sections(guides):
+            for language in site.LANGUAGES:
+                html = site.section_page(section, members, language, "", stylesheet="/assets/site.css")
+                links = site.PageLinks(html, Path("index.html"))
+                self.assertEqual(len(links.metrica_scripts), 1)
+                script = links.metrica_scripts[0][1]
+                settings = json.loads(re.search(r'window\.ym\(116318392, "init", (.*)\);', script)[1])
+                identifier = "uncategorized" if section.slug == "other" else section.slug
+                self.assertEqual(settings["params"], {"section_page": {identifier: language}})
+                self.assertIn(f'const route = "/{section.route(language)}";', script)
+                preview = site.section_page(section, members, language, "/preview",
+                                            stylesheet="/preview/assets/site.css")
+                self.assertNotIn("mc.yandex.ru", preview)
+
 
 class StylesheetTests(unittest.TestCase):
     def setUp(self):
@@ -315,6 +336,7 @@ class StylesheetTests(unittest.TestCase):
         self.build.mkdir()
         self.output = self.root / "dist"
         self.guides = site.read_guides()
+        shutil.copytree(site.ROOT / "sections", self.root / "sections")
 
     @staticmethod
     def build_artwork(guide, language, work, destination, env):
@@ -323,14 +345,20 @@ class StylesheetTests(unittest.TestCase):
         Image.new("RGB", (1, 1)).save(destination / guide.filename(language, "png"))
 
     @staticmethod
-    def build_preview(guides, language, work, destination, env):
-        Image.new("RGB", (1, 1)).save(destination / "catalog.png")
+    def build_preview(guides, language, work, destination, env, *, section=None):
+        Image.new("RGB", (1, 1)).save(destination / ("section.png" if section else "catalog.png"))
+
+    @staticmethod
+    def build_icon(section, work, destination, env):
+        destination.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
+                               '<path d="M1 1L9 9"/></svg>', encoding="utf-8")
 
     def build_site(self, base, css):
         self.source.write_bytes(css)
         with (patch.object(site, "ROOT", self.root), patch.object(site, "BUILD", self.build),
               patch.object(site, "DIST", self.output), patch.object(site, "build_artwork", self.build_artwork),
               patch.object(site, "build_catalog_preview", self.build_preview),
+              patch.object(site, "build_section_icon", self.build_icon),
               patch.object(site, "check_artwork")):
             site.build(self.guides, base)
         css_path = stylesheet.versioned_path(sha256(css).hexdigest())
@@ -342,7 +370,7 @@ class StylesheetTests(unittest.TestCase):
             links = site.PageLinks(path.read_text(encoding="utf-8"), path)
             self.assertEqual(links.stylesheets, [expected])
             pages[path.relative_to(self.output)] = links.stylesheets[0]
-        self.assertEqual(len(pages), 1 + 2 * (1 + len(self.guides)))
+        self.assertEqual(len(pages), 1 + len(site.published_routes(self.guides)))
         return pages
 
     def test_build_versions_all_pages_with_exact_css_bytes(self):
@@ -356,6 +384,29 @@ class StylesheetTests(unittest.TestCase):
                 self.assertEqual(first.keys(), second.keys())
                 for path in first:
                     self.assertNotEqual(first[path], second[path])
+
+    def test_section_content_and_icon_validation(self):
+        self.build_site("/preview", b"body { color: black; }")
+        section, members = next((section, members) for section, members in site.published_sections(self.guides)
+                                if len(members) > 1)
+        path = self.output / section.route("ru") / "index.html"
+        original = path.read_text(encoding="utf-8")
+        cards = re.findall(r"<li>\s*<a class=\"section-guide-card\".*?</li>", original, re.DOTALL)
+        self.assertEqual(len(cards), len(members))
+        placeholder = "<!-- first card -->"
+        swapped = original.replace(cards[0], placeholder, 1).replace(cards[1], cards[0], 1)
+        swapped = swapped.replace(placeholder, cards[1], 1)
+        for html in (original.replace(site.material_count("ru", len(members)), "999 справочников"),
+                     swapped):
+            with self.subTest(html=html[:100]):
+                path.write_text(html, encoding="utf-8")
+                with patch.object(site, "check_artwork"), self.assertRaisesRegex(ValueError, "invalid.*section"):
+                    site.validate(self.output, self.guides, "/preview")
+        path.write_text(original, encoding="utf-8")
+        icon = self.output / section.icon_route
+        icon.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0 10"/>')
+        with patch.object(site, "check_artwork"), self.assertRaisesRegex(ValueError, "section icon viewBox"):
+            site.validate(self.output, self.guides, "/preview")
 
     def test_validation_rejects_missing_duplicate_or_unconditional_analytics(self):
         self.build_site("", b"body { color: black; }")
@@ -500,6 +551,86 @@ class StylesheetTests(unittest.TestCase):
                 extra.write_text('<link rel="stylesheet" href="/assets/site.css">', encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "unexpected HTML pages: en/orphan/index.html"):
                     site.validate(self.output, self.guides, base)
+
+
+class SectionTests(unittest.TestCase):
+    def test_only_sections_with_members_have_routes(self):
+        guides = site.read_guides()
+        guide = next(guide for guide in guides if guide.section is not None)
+        unassigned = replace(guide, directory=Path("example-uncategorized"), section=None)
+        groups = {section.slug: members for section, members in site.published_sections([guide, unassigned])}
+        self.assertIn("other", groups)
+        self.assertEqual(groups["other"], [unassigned])
+        routes = site.published_routes([guide])
+        self.assertEqual(len(routes), 6)
+        self.assertIn(f"en/sections/{guide.section.slug}/", routes)
+        self.assertNotIn("en/sections/other/", routes)
+        with self.assertRaisesRegex(ValueError, "reserved for section pages"):
+            site.published_routes([replace(guide, directory=Path("sections"))])
+
+    def test_localized_title_order_and_identifier_tie_break(self):
+        guide = site.read_guides()[0]
+        def translated(slug, en, ru):
+            return replace(guide, directory=Path(slug), text={
+                "en": guide.text["en"] | {"title": en},
+                "ru": guide.text["ru"] | {"title": ru},
+            })
+        guides = [translated("z", "Alpha", "Я"), translated("a", "ALPHA", "Ёж"),
+                  translated("b", "Beta", "Еда")]
+        self.assertEqual([guide.slug for guide in site.sorted_section_guides(guides, "en")], ["a", "z", "b"])
+        self.assertEqual([guide.slug for guide in site.sorted_section_guides(guides, "ru")], ["b", "a", "z"])
+
+    def test_localized_counts(self):
+        for count, expected in ((1, "1 справочник"), (2, "2 справочника"), (11, "11 справочников"),
+                                (14, "14 справочников"), (21, "21 справочник"), (25, "25 справочников")):
+            self.assertEqual(site.material_count("ru", count), expected)
+        self.assertEqual(site.material_count("en", 1), "1 guide")
+        self.assertEqual(site.material_count("en", 2), "2 guides")
+
+    def test_section_metadata_requires_both_descriptions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            section = Path(temporary) / "example"
+            section.mkdir()
+            (section / "icon.tex").touch()
+            metadata = section / "section.toml"
+            metadata.write_text('[en]\nname = "Example"\ndescription = "Example guides"\n'
+                                '[ru]\nname = "Пример"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing or empty description"):
+                site.read_section(metadata)
+
+    def test_long_section_names_keep_samples_on_first_preview_page(self):
+        guide = next(guide for guide in site.read_guides() if guide.section is not None)
+        section = replace(guide.section, names={
+            "en": "Language, literature, translation, publishing, journalism, intercultural communication, "
+                  "libraries, education and the history of modern communication technologies",
+            "ru": "История международных отношений, дипломатии, политических институтов, государственных систем, "
+                  "общественных движений и культурных связей мировых цивилизаций",
+        })
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            cache = work / "cache"
+            cache.mkdir()
+            env = os.environ | {"TEXMFVAR": str(cache), "TEXMFCACHE": str(cache),
+                                "SOURCE_DATE_EPOCH": site.SOURCE_DATE_EPOCH, "FORCE_SOURCE_DATE": "1", "TZ": "UTC"}
+            source = work / "sample.tex"
+            source.write_text(r"\documentclass{article}\begin{document}\pagestyle{empty}"
+                              r"SectionPreviewMarker\end{document}", encoding="utf-8")
+            site.command(["lualatex", "-halt-on-error", "-interaction=nonstopmode", "-no-shell-escape", str(source)],
+                         cwd=work, env=env)
+            for language in site.LANGUAGES:
+                with self.subTest(language=language):
+                    guide_dir = work / "dist" / guide.route(language)
+                    guide_dir.mkdir(parents=True)
+                    shutil.copyfile(work / "sample.pdf", guide_dir / guide.filename(language, "pdf"))
+                    destination = work / "dist" / section.route(language)
+                    destination.mkdir(parents=True)
+                    site.build_catalog_preview([guide], language, work, destination, env, section=section)
+                    pdf = work / "section-preview" / section.slug / language / "preview.pdf"
+                    info = site.command(["pdfinfo", str(pdf)], env=env | {"LC_ALL": "C"})
+                    self.assertRegex(info, r"(?m)^Pages:\s*1\s*$")
+                    text = site.command(["pdftotext", "-f", "1", "-l", "1", str(pdf), "-"], env=env)
+                    self.assertIn("SectionPreviewMarker", text)
+                    site.check_png(destination / "section.png")
 
 
 if __name__ == "__main__":

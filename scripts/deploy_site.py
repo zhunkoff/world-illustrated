@@ -43,6 +43,7 @@ FIXED_FILES = {
 GUIDE_FILE = re.compile(
     r"(en|ru)/([a-z0-9]+(?:-[a-z0-9]+)*)/(?:index\.html|\2\.\1\.(?:pdf|svg|png))"
 )
+SECTION_FILE = re.compile(r"(en|ru)/sections/[a-z0-9]+(?:-[a-z0-9]+)*/(?:index\.html|section\.png)")
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 POSITIVE_INTEGER = re.compile(r"[1-9][0-9]*")
@@ -64,7 +65,7 @@ def static_asset(path):
 
 def site_path(path):
     if (not isinstance(path, str) or (path not in FIXED_FILES
-            and not GUIDE_FILE.fullmatch(path) and not static_asset(path))):
+            and not GUIDE_FILE.fullmatch(path) and not SECTION_FILE.fullmatch(path) and not static_asset(path))):
         raise ValueError(f"Unexpected site path: {path!r}")
     return path
 
@@ -751,11 +752,24 @@ class RemoteSite:
                 if active_css not in files:
                     self.verify({active_css: stylesheet.path_digest(active_css)})
 
-            # Assets first, catalogs and root later, release manifest last.
-            order = sorted(files, key=lambda path: (
-                path == MANIFEST, files[path] is None, path == "index.html",
-                path in {"en/index.html", "ru/index.html"}, path.endswith(".html"), path,
-            ))
+            # Install assets, guides, sections, catalogs and root in that order.
+            # Withdraw obsolete paths in reverse order; commit the manifest last.
+            def publication_order(path):
+                if path == MANIFEST:
+                    return 2, 0, path
+                if path == "index.html":
+                    level = 4
+                elif path in {"en/index.html", "ru/index.html"}:
+                    level = 3
+                elif path.endswith(".html") and SECTION_FILE.fullmatch(path):
+                    level = 2
+                elif path.endswith(".html"):
+                    level = 1
+                else:
+                    level = 0
+                return (1, -level, path) if files[path] is None else (0, level, path)
+
+            order = sorted(files, key=publication_order)
             for path in order:
                 data = files[path]
                 current = self.read(path)

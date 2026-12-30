@@ -7,11 +7,7 @@
   \newcommand{\guideBrand}{The World, Illustrated}
 \fi
 
-\definecolor{guideHeaderInk}{HTML}{203538}
-\tikzset{guide section icon/.style={
-  x=8mm, y=8mm, baseline=(current bounding box.center),
-  draw=guideHeaderInk, line width=0.65pt, line cap=round, line join=round,
-}}
+\input{../../latex/section-icon-style.tex}
 
 \fancypagestyle{plain}{%
   \fancyhf{}%
