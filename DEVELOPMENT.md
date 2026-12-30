@@ -39,14 +39,16 @@ bytes.
 The site and downloads go to `dist/`. The default base path is `/` for hosting
 at [world-illustrated.com](https://world-illustrated.com/). Publish the contents
 of `dist/` in the web server's document root. Opening `/` redirects to the
-English catalog at `/en/`. The Russian catalog is at `/ru/`. Catalog headings link
-to the corresponding localized section pages. Every localized page has a shared
+English catalog at `/en/`. The Russian catalog is at `/ru/`. Both homepages introduce the project and
+show a responsive catalog of published sections with shared icons, localized names
+and material counts. Each card links to its localized section page. Every localized page has a shared
 header with a disclosure listing the published sections in localized alphabetical
 order, with Other guides last, and a link to the equivalent page in the other
 language. Section and material pages have linked breadcrumbs. The shared footer
 contains author and license attribution and is the place to add links to published
 service pages. The check command verifies the root redirect, local links, header,
-section menu, breadcrumbs, section pages and icons, both versions of each guide, the SVGs,
+section menu, breadcrumbs, homepage section cards and counts, section pages and icons,
+both versions of each guide, the SVGs,
 the one-page A4 PDFs, and the SEO metadata and crawl files.
 Every HTML page links to `assets/site.<sha256>.css` under its configured base
 path, where the filename contains the full SHA-256 of the emitted CSS bytes.
@@ -359,7 +361,8 @@ license for the guide and downloads. Put printed source citations and required
 third-party notices in the `guidesources` environment at the end of the guide.
 It sets the footer text to 8 pt with 11 pt line spacing.
 
-The build adds the guide to both catalogs. Keep the sources in Git and leave
+The build adds the guide to the corresponding section page in both languages and
+updates the homepage section count. Keep the sources in Git and leave
 the generated files in the ignored `build/` and `dist/` directories.
 
 ## Add a section
@@ -380,9 +383,12 @@ which repeats on every PDF page and appears in the SVG preview. See the
 [Moon phases guide](materials/moon-phases/) and its
 [section](sections/space-astronomy/) for examples.
 
-Both catalogs group guides by their localized section names and link each
-heading to `/en/sections/<id>/` or `/ru/sections/<id>/`. The build publishes
-pages only for sections with materials and generates the shared icons as
+Both homepages show section cards sorted by their localized names, with Other
+guides last. Each card displays the shared icon and localized material count and
+links to `/en/sections/<id>/` or `/ru/sections/<id>/`. Existing homepage fragment
+links (`#section-<id>` and `#uncategorized`) still target the corresponding card
+headings. The build publishes pages only for sections with materials and
+generates the shared icons as
 `assets/section-icons/<id>.svg` from the same TikZ sources used in the PDF
 headers. Section pages list their guides by localized title, with the material
 identifier as the tie-break, and use localized share previews.
