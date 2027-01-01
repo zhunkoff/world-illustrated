@@ -3,7 +3,7 @@ publication_date = 2026-12-24
 pdf_document_id = "c568bec8-0dcc-423e-8577-ee89df06fe3b"
 title = "The 3-4-5 triangle"
 description = "The Pythagorean theorem gives a hypotenuse of 5 units when the legs of a right triangle measure 3 and 4 units."
-alt = "A right triangle with legs labeled 3 and 4, a hypotenuse labeled 5, and a square marking the right angle."
+alt = "A right triangle with legs labeled 3 and 4, a hypotenuse labeled 5, and a square marking the right angle. The calculation below shows that 3 squared plus 4 squared equals 9 plus 16, which equals 25, or 5 squared."
 
 [ru]
 pdf_document_id = "8a8a9e48-8df7-40f5-8b84-38831688618e"
