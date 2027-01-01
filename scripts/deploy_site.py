@@ -2,11 +2,13 @@
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 from hashlib import sha256
 import io
+from itertools import islice
 import json
 import math
 import os
@@ -35,6 +37,7 @@ PENDING = ".world-illustrated-pending.json"
 OPERATION_LOCK = ".world-illustrated-operation.json"
 CSS_RETENTION = ".world-illustrated-css-retention.json"
 CSS_RETENTION_PERIOD = timedelta(days=90)
+SFTP_READ_WORKERS = 3
 KNOWN_HOSTS = Path(__file__).resolve().parents[1] / ".github" / "production_known_hosts"
 FIXED_FILES = {
     "index.html", "robots.txt", "sitemap.xml", stylesheet.LEGACY_PATH,
@@ -237,10 +240,9 @@ def retained_stylesheets(plan, state):
 def changes_for_operation(remote, plan, states, target, *, mismatch):
     expected = expected_files(plan, states)
     updates = {}
+    observed_files = remote.verify_reads(dict(sorted(expected.items())), mismatch)
     for path in sorted(expected):
-        observed = digest(remote.read(path))
-        if observed not in expected[path]:
-            raise ValueError(f"{mismatch}: {path}")
+        observed = observed_files[path]
         expected[path] = {observed}
         data = target.get(path)
         if immutable_stylesheet(plan, path) is not None and (data is None or observed == digest(data)):
@@ -452,6 +454,7 @@ class RemoteSite:
         self.lock_owner = None
         self.release_recorded = False
         self.reconnect = reconnect
+        self.read_peers = ()
         home = PurePosixPath(self.call("normalize", sftp.normalize, "."))
         if not home.is_absolute():
             raise ValueError("SFTP home is not an absolute path")
@@ -459,7 +462,8 @@ class RemoteSite:
         self.require_directory(self.root)
 
     def call(self, operation, method, *args, **kwargs):
-        self.metrics.operations[operation] += 1
+        with self.metrics.timing_lock:
+            self.metrics.operations[operation] += 1
         with self.metrics.timing("sftp", operation):
             return method(*args, **kwargs)
 
@@ -476,7 +480,8 @@ class RemoteSite:
         name = relative.parts[0]
         control = name in {MANIFEST, PENDING, OPERATION_LOCK, CSS_RETENTION} or name.startswith(".world-illustrated-stage-")
         content = path in self.content_staging or not control
-        self.metrics.transfers[f"{'content' if content else 'control'}_{direction}"] += size
+        with self.metrics.timing_lock:
+            self.metrics.transfers[f"{'content' if content else 'control'}_{direction}"] += size
 
     def attrs(self, path):
         try:
@@ -496,14 +501,24 @@ class RemoteSite:
                 or self.call("normalize", self.sftp.normalize, str(path)) != str(path)):
             raise ValueError(f"Expected a real SFTP directory: {path}")
 
-    def require_parent(self, path):
+    def require_parent(self, path, *, allow_missing=False):
         if path == self.root or not path.is_relative_to(self.root):
             raise ValueError(f"SFTP path outside the document root: {path}")
+        if allow_missing:
+            return self.directory(str(path.parent.relative_to(self.root))) is not None
         self.require_directory(path.parent)
+        return True
 
-    def regular_file(self, path):
+    def regular_file(self, path, *, allow_missing_parent=False):
+        if allow_missing_parent and not self.require_parent(path, allow_missing=True):
+            return None
+        # A directory walk can finish just before an ancestor is substituted.
+        # Keep the separate immediate-parent check from the original read path.
         self.require_parent(path)
         attrs = self.attrs(path)
+        if attrs is None and allow_missing_parent:
+            # Absence is evidence too: reject a parent substitution during lstat.
+            self.require_parent(path)
         if attrs is not None and not stat.S_ISREG(attrs.st_mode):
             raise ValueError(f"Expected a regular SFTP file: {path}")
         return attrs
@@ -513,9 +528,33 @@ class RemoteSite:
         self.call("mkdir", self.sftp.mkdir, str(path), mode=mode)
         self.require_directory(path)
 
+    def existing_directory(self, path):
+        # A successful REALPATH must equal the full lexical path; it follows
+        # every ancestor, including the document root. Check that identity
+        # before looking up the leaf, then validate its type and recheck the
+        # canonical path after lstat. If any component is absent, use the full walk below
+        # to distinguish an absent directory from a conflicting ancestor.
+        try:
+            canonical = self.call("normalize", self.sftp.normalize, str(path))
+        except OSError as error:
+            if error.errno in {errno.ENOENT, errno.ENOTDIR}:
+                return False
+            raise
+        if canonical != str(path):
+            raise ValueError(f"Expected a real SFTP directory: {path}")
+        attrs = self.attrs(path)
+        if attrs is None:
+            return False
+        self.validate_directory(path, attrs)
+        return True
+
     def directory(self, path, create=False):
         if path != "." and not ASSET_DIRECTORY.fullmatch(path):
             site_path(f"{path}/index.html")
+        if path != ".":
+            destination = self.root / path
+            if self.existing_directory(destination):
+                return destination
         self.require_directory(self.root)
         parent = self.root
         for part in PurePosixPath(path).parts:
@@ -547,8 +586,8 @@ class RemoteSite:
         self.require_directory(path)
         return entries
 
-    def read_file(self, path):
-        if self.regular_file(path) is None:
+    def read_file(self, path, *, allow_missing_parent=False):
+        if self.regular_file(path, allow_missing_parent=allow_missing_parent) is None:
             return None
         self.require_parent(path)
         with self.open(path, "rb") as handle:
@@ -560,12 +599,9 @@ class RemoteSite:
 
     def read(self, path):
         relative = self.relative_file(path)
-        # read_file validates the immediate parent before stat/open and after
-        # reading. At the root, there are no additional components to traverse.
-        if relative.parent == PurePosixPath("."):
-            return self.read_file(self.root / relative)
-        destination = self.destination(path)
-        return None if destination is None else self.read_file(destination)
+        # Resolve missing nested parents safely while retaining the fresh
+        # parent checks before stat/open, on absence and after reading.
+        return self.read_file(self.root / relative, allow_missing_parent=relative.parent != PurePosixPath("."))
 
     def stage_file(self, path, data):
         self.require_parent(path)
@@ -676,9 +712,7 @@ class RemoteSite:
                 raise ValueError(f"Remote directory differs from the expected state: {path}")
 
     def verify_expected(self, expected, expected_directories):
-        for path, checksums in expected.items():
-            if digest(self.read(path)) not in checksums:
-                raise ValueError(f"Remote file changed during staging: {path}")
+        self.verify_reads(expected, "Remote file changed during staging")
         self.verify_directories(expected_directories)
 
     def remove_created_directories(self, previous_directories):
@@ -808,10 +842,68 @@ class RemoteSite:
             self.require_parent(stage)
             self.call("rmdir", self.sftp.rmdir, str(stage))
 
+    def set_read_peers(self, peers):
+        peers = tuple(peers)
+        clients = {id(reader.sftp) for reader in (self, *peers)}
+        if (len(peers) >= SFTP_READ_WORKERS or len(clients) != len(peers) + 1
+                or any(peer.root != self.root or peer.metrics is not self.metrics for peer in peers)):
+            raise ValueError("Invalid SFTP verification channels or document root")
+        self.read_peers = peers
+
+    def verify_reads(self, expected, mismatch):
+        def check(reader, item):
+            path, checksums = item
+            observed = digest(reader.read(path))
+            if observed not in checksums:
+                raise ValueError(f"{mismatch}: {path}")
+            return path, observed
+
+        if not self.read_peers or len(expected) < 2:
+            return dict(check(self, item) for item in expected.items())
+
+        # Readers have separate SFTP client channels. The coordinator holds the
+        # operation lock, performs every live mutation, and waits for all
+        # admitted reads before leaving this verification boundary.
+        readers = (self, *self.read_peers)
+        items = iter(expected.items())
+        observed = {}
+        admission = Lock()
+        failed = False
+
+        def guarded(reader, item):
+            nonlocal failed
+            with admission:
+                if failed:
+                    return None
+            try:
+                return check(reader, item)
+            except BaseException:
+                with admission:
+                    failed = True
+                raise
+
+        with ThreadPoolExecutor(max_workers=len(readers)) as pool:
+            while batch := list(islice(items, len(readers))):
+                futures = []
+                try:
+                    for reader, item in zip(readers, batch):
+                        with admission:
+                            if failed:
+                                break
+                            futures.append(pool.submit(guarded, reader, item))
+                    for future in as_completed(futures):
+                        result = future.result()
+                        if result is not None:
+                            path, checksum = result
+                            observed[path] = checksum
+                finally:
+                    for future in futures:
+                        future.cancel()
+        return observed
+
     def verify(self, checksums):
-        for path, checksum in checksums.items():
-            if digest(self.read(path)) != checksum:
-                raise ValueError(f"Published file verification failed: {path}")
+        self.verify_reads({path: {checksum} for path, checksum in checksums.items()},
+                          "Published file verification failed")
 
 
 def read_retention(remote):
@@ -907,7 +999,7 @@ def cleanup_stylesheets(remote, manifest_checksum, *, now=None, remove_empty_ass
 
 
 @contextmanager
-def sftp_connection(metrics):
+def ssh_connection(metrics):
     import paramiko
 
     key = paramiko.Ed25519Key.from_private_key(io.StringIO(os.environ["SFTP_PRIVATE_KEY"]))
@@ -919,18 +1011,43 @@ def sftp_connection(metrics):
                            allow_agent=False, look_for_keys=False, timeout=30,
                            banner_timeout=30, auth_timeout=30)
         client.get_transport().set_keepalive(15)
-        with metrics.timing("ssh", "open_sftp"):
-            session = client.open_sftp()
-        with session as sftp:
-            sftp.get_channel().settimeout(60)
-            yield sftp
+        yield client
 
 
 @contextmanager
-def connect(metrics=None):
+def open_sftp(client, metrics):
+    with metrics.timing("ssh", "open_sftp"):
+        session = client.open_sftp()
+    with session as sftp:
+        sftp.get_channel().settimeout(60)
+        yield sftp
+
+
+@contextmanager
+def sftp_connection(metrics):
+    with ssh_connection(metrics) as client, open_sftp(client, metrics) as sftp:
+        yield sftp
+
+
+@contextmanager
+def connect(metrics=None, *, parallel_reads=False):
+    import paramiko
+
     metrics = metrics if metrics is not None else DeploymentMetrics()
-    with sftp_connection(metrics) as sftp:
-        yield RemoteSite(sftp, metrics, reconnect=lambda: sftp_connection(metrics))
+    with ssh_connection(metrics) as client, ExitStack() as stack:
+        sessions = [stack.enter_context(open_sftp(client, metrics))]
+        if parallel_reads:
+            for _ in range(SFTP_READ_WORKERS - 1):
+                try:
+                    sessions.append(stack.enter_context(open_sftp(client, metrics)))
+                except paramiko.ChannelException:
+                    # The authenticated server may limit concurrent channels.
+                    # Only an explicitly rejected extra channel is optional.
+                    print(f"::warning::Additional SFTP verification channel refused; using {len(sessions)} channels", flush=True)
+                    break
+        remote = RemoteSite(sessions[0], metrics, reconnect=lambda: sftp_connection(metrics))
+        remote.set_read_peers(RemoteSite(session, metrics) for session in sessions[1:])
+        yield remote
 
 
 def validate_run(run_id, run_attempt):
@@ -1252,7 +1369,7 @@ def main():
         return
     previous_metrics = metrics.previous_steps(args.command, args.metrics_file)
     try:
-        with connect(metrics) as remote:
+        with connect(metrics, parallel_reads=args.command == "publish") as remote:
             if args.command == "prepare":
                 integrity.prepare_release(github, remote, args.site, args.backup, args.commit,
                                           args.artifact_digest, args.run_id, args.run_attempt)

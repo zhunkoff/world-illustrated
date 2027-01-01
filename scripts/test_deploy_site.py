@@ -3,6 +3,7 @@
 import contextlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import errno
 import io
 import json
 import os
@@ -12,7 +13,7 @@ import subprocess
 import tempfile
 from threading import Barrier, Event, Lock, local
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from scripts import deploy_site as deploy, stylesheet
 from scripts import production_integrity as integrity
@@ -1089,16 +1090,347 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual((original_root / "index.html").read_bytes(), self.placeholder)
         self.assertEqual((self.other_site / "index.html").read_bytes(), b"other site")
 
-    def test_existing_directory_uses_one_stat_per_component(self):
+    def test_existing_directory_checks_canonical_leaf_without_walking_ancestors(self):
         (self.root / "en").mkdir()
         self.remote.metrics = deploy.DeploymentMetrics()
         self.assertEqual(self.remote.directory("en"), self.root / "en")
-        self.assertEqual(self.remote.metrics.operations["lstat"], 2)
+        self.assertEqual(self.remote.metrics.operations["lstat"], 1)
         self.assertEqual(self.remote.metrics.operations["normalize"], 2)
         (self.root / "en").rmdir()
         (self.root / "en").symlink_to(self.other_site, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, "real SFTP directory"):
             self.remote.directory("en")
+
+    def test_nested_read_retains_immediate_parent_validation(self):
+        target = self.root / "ru/right-triangle/index.html"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"nested page")
+        self.remote.metrics = deploy.DeploymentMetrics()
+        with patch.object(self.sftp, "lstat", wraps=self.sftp.lstat) as stat:
+            self.assertEqual(self.remote.read("ru/right-triangle/index.html"), b"nested page")
+        self.assertEqual(self.remote.metrics.operations["lstat"], 6)
+        self.assertEqual(self.remote.metrics.operations["normalize"], 5)
+        self.assertEqual([call.args[0] for call in stat.call_args_list], [
+            str(target.parent), str(target.parent), str(target), str(target.parent), str(target.parent), str(target)])
+
+    def test_nested_parent_substitution_after_directory_walk_rejects_missing_file_before_stat(self):
+        target = self.root / "ru/right-triangle/index.html"
+        target.parent.mkdir(parents=True)
+        outside = self.other_site / "empty"
+        outside.mkdir()
+        directory = self.remote.directory
+
+        def substitute(path, *args, **kwargs):
+            result = directory(path, *args, **kwargs)
+            if path == "ru/right-triangle":
+                target.parent.rename(target.parent.with_name("original-right-triangle"))
+                target.parent.symlink_to(outside, target_is_directory=True)
+            return result
+
+        with patch.object(self.remote, "directory", side_effect=substitute), \
+                patch.object(self.sftp, "lstat", wraps=self.sftp.lstat) as stat:
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.read("ru/right-triangle/index.html")
+            self.assertNotIn(str(target), [call.args[0] for call in stat.call_args_list])
+
+    def test_nested_absence_rejects_parent_substituted_during_missing_file_stat(self):
+        target = self.root / "ru/right-triangle/index.html"
+        target.parent.mkdir(parents=True)
+        outside = self.other_site / "empty"
+        outside.mkdir()
+        original_stat = self.sftp.lstat
+
+        def substitute(path):
+            if path == str(target):
+                try:
+                    return original_stat(path)
+                except FileNotFoundError:
+                    target.parent.rename(target.parent.with_name("original-right-triangle"))
+                    target.parent.symlink_to(outside, target_is_directory=True)
+                    raise
+            return original_stat(path)
+
+        with patch.object(self.sftp, "lstat", side_effect=substitute):
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.read("ru/right-triangle/index.html")
+
+    def test_nested_missing_parent_falls_back_to_safe_walk_and_creation(self):
+        target = self.root / "ru/right-triangle/index.html"
+        normalize = self.sftp.normalize
+
+        def realpath(path):
+            if not Path(path).exists():
+                raise FileNotFoundError(errno.ENOENT, "missing path", path)
+            return normalize(path)
+
+        with patch.object(self.sftp, "normalize", side_effect=realpath):
+            self.assertIsNone(self.remote.read("ru/right-triangle/index.html"))
+            self.assertFalse(target.parent.exists())
+            self.assertEqual(self.remote.directory("ru/right-triangle", create=True), target.parent)
+        target.parent.rmdir()
+        target.parent.parent.rmdir()
+        target.parent.parent.symlink_to(self.other_site, target_is_directory=True)
+        with patch.object(self.sftp, "normalize", side_effect=realpath):
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.read("ru/right-triangle/index.html")
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.directory("ru/right-triangle", create=True)
+        self.assertFalse((self.other_site / "right-triangle").exists())
+        target.parent.parent.unlink()
+        dangling = self.directory / "absent"
+        target.parent.parent.symlink_to(dangling, target_is_directory=True)
+        with patch.object(self.sftp, "normalize", side_effect=realpath):
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.read("ru/right-triangle/index.html")
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.directory("ru/right-triangle", create=True)
+        self.assertFalse(dangling.exists())
+        target.parent.parent.unlink()
+        target.parent.parent.write_bytes(b"directory conflict")
+        with patch.object(self.sftp, "normalize", side_effect=realpath):
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.directory("ru/right-triangle", create=True)
+        self.assertEqual(target.parent.parent.read_bytes(), b"directory conflict")
+
+    def test_nested_fast_path_rejects_parent_substituted_during_leaf_stat(self):
+        nested = self.root / "ru/right-triangle"
+        nested.mkdir(parents=True)
+        (nested / "index.html").write_bytes(b"legitimate")
+        other = self.other_site / "right-triangle"
+        other.mkdir()
+        (other / "index.html").write_bytes(b"outside")
+        original_stat = self.sftp.lstat
+
+        def substitute(path):
+            observed = original_stat(path)
+            if path == str(nested):
+                nested.parent.rename(self.root / "original-ru")
+                nested.parent.symlink_to(self.other_site, target_is_directory=True)
+            return observed
+
+        with patch.object(self.sftp, "lstat", side_effect=substitute), patch.object(self.sftp, "open", wraps=self.sftp.open) as opened:
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.read("ru/right-triangle/index.html")
+            opened.assert_not_called()
+        self.assertEqual((other / "index.html").read_bytes(), b"outside")
+
+    def test_nested_read_rejects_parent_substituted_after_file_stat(self):
+        target = self.root / "ru/right-triangle/index.html"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"legitimate")
+        other = self.other_site / "index.html"
+        original_stat = self.sftp.lstat
+
+        def substitute(path):
+            observed = original_stat(path)
+            if path == str(target):
+                target.parent.rename(target.parent.with_name("original-right-triangle"))
+                target.parent.symlink_to(self.other_site, target_is_directory=True)
+            return observed
+
+        with patch.object(self.sftp, "lstat", side_effect=substitute), patch.object(self.sftp, "open", wraps=self.sftp.open) as opened:
+            with self.assertRaisesRegex(ValueError, "real SFTP directory"):
+                self.remote.read("ru/right-triangle/index.html")
+            opened.assert_not_called()
+        self.assertEqual(other.read_bytes(), b"other site")
+
+    def test_independent_sftp_reads_use_distinct_channels(self):
+        peers = [deploy.RemoteSite(LocalSFTP(self.home), self.remote.metrics) for _ in range(2)]
+        self.remote.set_read_peers(peers)
+        readers = [self.remote, *peers]
+        barrier = Barrier(3, timeout=5)
+        payloads = {f"en/guide-{index}/index.html": bytes([index]) for index in range(3)}
+        calls = []
+        lock = Lock()
+
+        def read(reader, path):
+            with lock:
+                calls.append((reader, path))
+            barrier.wait()
+            return payloads[path]
+
+        expected = {path: {deploy.digest(data)} for path, data in payloads.items()}
+        with contextlib.ExitStack() as stack:
+            for reader in readers:
+                stack.enter_context(patch.object(reader, "read", side_effect=lambda path, reader=reader: read(reader, path)))
+            self.assertEqual(self.remote.verify_reads(expected, "mismatch"),
+                             {path: deploy.digest(data) for path, data in payloads.items()})
+        self.assertEqual({reader for reader, _ in calls}, set(readers))
+        with self.assertRaisesRegex(ValueError, "Invalid SFTP verification channels"):
+            self.remote.set_read_peers([self.remote])
+        with self.assertRaisesRegex(ValueError, "Invalid SFTP verification channels"):
+            self.remote.set_read_peers([deploy.RemoteSite(LocalSFTP(self.home))])
+        other_home = self.directory / "different-home"
+        (other_home / deploy.DOCUMENT_ROOT).mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Invalid SFTP verification channels"):
+            self.remote.set_read_peers([deploy.RemoteSite(LocalSFTP(other_home), self.remote.metrics)])
+
+    def test_optional_sftp_channels_fall_back_only_on_explicit_channel_rejection(self):
+        class ChannelException(Exception):
+            pass
+
+        # The site build environment does not require the Paramiko package.
+        # Exercise the connection policy separately from the transport.
+        paramiko = Mock(ChannelException=ChannelException)
+        client = object()
+        for error, fallback in ((ChannelException("refused"), True), (OSError("disconnected"), False)):
+            with self.subTest(error=type(error).__name__), patch.dict("sys.modules", paramiko=paramiko), \
+                    patch.object(deploy, "ssh_connection", return_value=contextlib.nullcontext(client)), \
+                    patch.object(deploy, "open_sftp", side_effect=[contextlib.nullcontext(self.sftp), error]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                if fallback:
+                    with deploy.connect(parallel_reads=True) as remote:
+                        self.assertEqual(remote.read_peers, ())
+                        self.assertIs(remote.sftp, self.sftp)
+                    self.assertIn("Additional SFTP verification channel refused", output.getvalue())
+                else:
+                    with self.assertRaisesRegex(OSError, "disconnected"), deploy.connect(parallel_reads=True):
+                        self.fail("Transport failure must stop deployment")
+
+        with patch.dict("sys.modules", paramiko=paramiko), \
+                patch.object(deploy, "ssh_connection", return_value=contextlib.nullcontext(client)), \
+                patch.object(deploy, "open_sftp", side_effect=ChannelException("primary refused")):
+            with self.assertRaisesRegex(ChannelException, "primary refused"), deploy.connect(parallel_reads=True):
+                self.fail("The primary SFTP channel is mandatory")
+
+        peer = LocalSFTP(self.home)
+        with patch.dict("sys.modules", paramiko=paramiko), \
+                patch.object(deploy, "ssh_connection", return_value=contextlib.nullcontext(client)), \
+                patch.object(deploy, "open_sftp", side_effect=[contextlib.nullcontext(self.sftp),
+                             contextlib.nullcontext(peer), ChannelException("refused")]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with deploy.connect(parallel_reads=True) as remote:
+                self.assertEqual(len(remote.read_peers), 1)
+                self.assertIs(remote.read_peers[0].sftp, peer)
+
+        clients = [self.sftp, LocalSFTP(self.home), LocalSFTP(self.home)]
+        with patch.dict("sys.modules", paramiko=paramiko), \
+                patch.object(deploy, "ssh_connection", return_value=contextlib.nullcontext(client)), \
+                patch.object(deploy, "open_sftp", side_effect=[contextlib.nullcontext(session) for session in clients]):
+            with deploy.connect(parallel_reads=True) as remote:
+                self.assertEqual([reader.sftp for reader in (remote, *remote.read_peers)], clients)
+                self.assertTrue(all(reader.metrics is remote.metrics and reader.root == remote.root for reader in remote.read_peers))
+
+    def test_parallel_sftp_failure_drains_admitted_reads_before_returning(self):
+        peers = [deploy.RemoteSite(LocalSFTP(self.home), self.remote.metrics) for _ in range(2)]
+        self.remote.set_read_peers(peers)
+        readers = [self.remote, *peers]
+        barrier = Barrier(3, timeout=5)
+        failed = Event()
+        drained = []
+        calls = []
+        lock = Lock()
+
+        def read(path):
+            with lock:
+                calls.append(path)
+            barrier.wait()
+            if path.endswith("0/index.html"):
+                failed.set()
+                return b"wrong"
+            if not failed.wait(timeout=5):
+                raise AssertionError("Expected the failing read to signal its peers")
+            with lock:
+                drained.append(path)
+            return b"ok"
+
+        expected = {f"en/guide-{index}/index.html": {deploy.digest(b"ok")} for index in range(6)}
+        with contextlib.ExitStack() as stack:
+            for reader in readers:
+                stack.enter_context(patch.object(reader, "read", side_effect=read))
+            with self.assertRaisesRegex(ValueError, "mismatch: en/guide-0/index.html"):
+                self.remote.verify_reads(expected, "mismatch")
+        self.assertCountEqual(calls, list(expected)[:3])
+        self.assertCountEqual(drained, list(expected)[1:3])
+
+    def test_publication_with_parallel_checks_preserves_recovery(self):
+        self.prepare_mixed_delta()
+        self.prepare_second()
+        peers = [deploy.RemoteSite(LocalSFTP(self.home), self.remote.metrics) for _ in range(2)]
+        self.remote.set_read_peers(peers)
+        self.publish_second()
+        deploy.finish(self.remote, self.backup2, "after")
+        self.assert_release(self.second, self.second_commit)
+        self.remote.set_read_peers(())
+        deploy.restore(self.remote, self.backup2)
+        deploy.finish(self.remote, self.backup2, "before")
+        self.assert_release(self.first, self.first_commit)
+
+    def test_failed_parallel_staging_verification_cleans_up_and_allows_retry(self):
+        self.prepare_mixed_delta()
+        self.prepare_second()
+        peer = deploy.RemoteSite(LocalSFTP(self.home), self.remote.metrics)
+        self.remote.set_read_peers([peer])
+        verify_expected = self.remote.verify_expected
+
+        def fail_read(expected, directories):
+            with patch.object(peer, "read", side_effect=OSError("verification channel lost")):
+                verify_expected(expected, directories)
+
+        with patch.object(self.remote, "verify_expected", side_effect=fail_read):
+            with self.assertRaisesRegex(OSError, "verification channel lost"):
+                self.publish_second()
+        self.assert_release(self.first, self.first_commit)
+        self.assertFalse((self.root / self.new_file).exists())
+        self.publish_second()
+        deploy.finish(self.remote, self.backup2, "after")
+        self.assert_release(self.second, self.second_commit)
+
+    def test_peer_failure_after_public_gate_preserves_transaction_until_serial_resume(self):
+        self.prepare_mixed_delta()
+        self.prepare_second()
+        peer = deploy.RemoteSite(LocalSFTP(self.home), self.remote.metrics)
+        self.remote.set_read_peers([peer])
+        github = self.verified_github()
+        production = {"id": 12}
+        records = [github.latest_deployment(integrity.RECORD_ENVIRONMENT)]
+        statuses = {44: {"state": "success"}, 13: {"id": 13, "state": "failure"}}
+        github.latest_deployment.side_effect = lambda environment: production if environment == "production" else records[-1]
+        github.previous_production_attempts.side_effect = lambda anchor, latest: [latest]
+        github.latest_status.side_effect = statuses.get
+
+        def api(path, body):
+            self.assertIsNotNone(self.remote.read(deploy.OPERATION_LOCK))
+            if path == "deployments":
+                record = {"id": 45, "task": body["task"], "sha": body["ref"],
+                          "environment": body["environment"], "payload": body["payload"]}
+                records.append(record)
+                return record
+            self.assertEqual(path, "deployments/45/statuses")
+            self.assertEqual(body["state"], "success")
+            self.assertIsNone(self.remote.read(deploy.PENDING))
+            statuses[45] = {"id": 46, "state": "success", "environment": body["environment"]}
+            return statuses[45]
+
+        github.api.side_effect = api
+        gate_complete = Event()
+        verify_public = integrity.verify_release_public
+        read = peer.read
+
+        def verify(*args, **kwargs):
+            verify_public(*args, **kwargs)
+            gate_complete.set()
+
+        def fail_final_read(path):
+            if gate_complete.is_set():
+                raise OSError("final SFTP verification channel lost")
+            return read(path)
+
+        with patch.object(integrity, "verify_release_public", side_effect=verify), \
+                patch.object(peer, "read", side_effect=fail_final_read):
+            with self.assertRaisesRegex(OSError, "final SFTP verification channel lost"):
+                integrity.publish_release(github, self.remote, self.second, self.backup2, self.second_commit, self.digest2)
+        self.assertTrue(gate_complete.is_set())
+        self.assertIsNotNone(self.remote.read(deploy.PENDING))
+        self.assertIsNone(self.remote.read(deploy.OPERATION_LOCK))
+        self.assertNotIn(45, statuses)
+        self.assertEqual(github.api.call_count, 1)
+        self.assert_host_preserved()
+        production["id"] = 13
+        self.remote.set_read_peers(())
+        integrity.resume_release(github, self.remote, self.backup2, "after", 45)
+        self.assert_release(self.second, self.second_commit)
+        self.assertEqual(statuses[45]["state"], "success")
 
     def test_repeat_http_checks_run_concurrently_between_manifest_checks(self):
         css = self.make_versioned(self.first)
@@ -1811,10 +2143,11 @@ class DeploymentTests(unittest.TestCase):
         for command, extra, method, expected in cases:
             argv = ["deploy_site.py", command, "--repo", repo, "--backup", str(self.backup1), *extra]
             with (self.subTest(command=command), patch("sys.argv", argv),
-                  patch.object(deploy, "connect", return_value=contextlib.nullcontext(self.remote)),
+                  patch.object(deploy, "connect", return_value=contextlib.nullcontext(self.remote)) as connect,
                   patch.object(integrity, "GitHub", return_value=github),
                   patch.object(integrity, method) as operation):
                 deploy.main()
+                connect.assert_called_once_with(ANY, parallel_reads=command == "publish")
                 operation.assert_called_once_with(*expected)
 
     def test_conflict_after_staging_stops_before_publication_or_marker(self):
