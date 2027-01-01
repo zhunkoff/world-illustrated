@@ -106,6 +106,20 @@ its ancestors or managed files through the hosting panel or other SFTP sessions
 while a production job is running. SFTP path checks and individual file operations
 are separate server requests.
 
+For an existing nested directory, the client validates its full canonical path,
+checks the directory type with `lstat` and revalidates the canonical path.
+Missing directories still require the validated ancestor walk before creation.
+Every nested file lookup retains a separate fresh immediate-parent check before
+`lstat`. If `lstat` reports an absent file, the client rechecks the parent
+before accepting that result. File reads also retain the parent check
+immediately before opening and the file and parent checks after reading.
+Publication can perform
+independent SFTP checksum checks on up to three channels of the same authenticated
+SSH connection. The operation owner holds the exclusive lock and performs
+mutations sequentially after all admitted reads have finished. Failed checks
+stop publication before the next mutation stage and leave the recovery protocol intact.
+An explicitly rejected additional channel reduces the available concurrency.
+
 The job logs and Actions summary report classification counts, phase wall times
 (preparation and backup, staging and publication, verification, finalization),
 SFTP content and control-file bytes transferred by completed reads and writes, and operation
@@ -138,6 +152,135 @@ at the file-handle and protocol boundaries. Their actual paths, payloads,
 classification and bytes must match the verified delta and control files.
 The worker and host independently reconcile publication and recovery totals
 with the measured operation steps, including the local artifact handoff.
+Issue #153 adds a single nested HTML file scenario using the authenticated
+`ru/right-triangle/index.html` fixture and a deterministic 496-byte change.
+The `wan-110ms`, `wan-160ms` and `wan-180ms` profiles model the higher production
+metadata-call latencies, including the conditions observed after Issue #112.
+Before and after each profile, the benchmark records
+individual metadata RTTs, verified transfer-probe bytes and durations, and queue
+observations. The launcher checks the monotonic calibration and scenario windows,
+the individual probe intervals, queue counter progression, and the configured
+delay and transfer-rate bounds. The host independently rebuilds and validates
+each requested workload from the authenticated archive at its requested size,
+including both release manifests, the deterministic target commit, recovery plan
+and marker, affected and canonical checksums, and file and byte inventories.
+The host also verifies the workflow and artifact metadata.
+For source artifacts with section homepages and recently published cards, the
+fixture updates section counts and the recent list in both languages when
+adding synthetic materials or constructing a scaled collection. Synthetic
+additions represent a common new first-publication day later than the source
+collection, with ties ordered by identifier and a maximum of four recent cards.
+The original publication order is taken from the authenticated source homepage.
+The verifier independently reconstructs localized section and recently
+published cards from the authenticated source and checks all cloned card
+markup and the exact homepage bytes. This includes scaled additions beyond
+the four recent cards. Reverse deletion restores the source listing, and corrections
+to an existing material preserve its position. Historical source artifacts
+without the recent block remain supported.
+It also derives the expected length of each payload from the reconstructed
+files and control data, validates synthetic lock and retention JSON, and
+matches every observed SFTP upload, download and public HTTP success body to
+its verified checksum and length. Individual command and artifact handoff
+durations are bound to absolute monotonic intervals within the sample. In
+shaped profiles the actual synchronous SFTP, SSH and HTTP calls and command
+transfer times must respect the configured latency and rate bounds.
+Each SFTP protocol request and response is also retained with its channel,
+native call, sequence number, path and transfer offset where applicable,
+payload size and monotonic interval. The host reconciles request counters,
+file handles, the pinned client's full-read/write chunk sequence and the
+configured round-trip and transfer-rate bounds for each packet. Successful
+HTTP bodies must respect the rate bound too. All overlapping positive-payload
+SFTP and HTTP transfers share the shaped loopback queue. For every window
+enclosing transfers within an overlapping group, their combined bytes must
+fit the configured rate (with a 1 ms timing tolerance). The host matches native
+metadata arguments to protocol paths, checks canonical directory identities
+and real file/directory types, and requires `NO_SUCH_FILE` for each observed
+absence at its exact verification path and time. It binds the fresh LSTAT and
+REALPATH checks to the immediate parent before file access, after reads, and
+around each directory or file mutation on the same channel and verification
+pass. Each native read retains the checksum of its returned bytes at its own
+call interval, including reads before the verification passes. The host
+reconciles these checksums with the independently verified download payloads
+and replays the authenticated initial file and directory state across prepare,
+publish, interruption and restore. Every LSTAT status, exclusive create,
+read, write, rename and removal must agree with the state at that operation;
+read-back requires a successful file LSTAT before opening and after closing.
+The validator derives the exact ordered live mutation set from the
+authenticated fixture, including the planned interruption and rollback. It
+requires completed staged read-backs, the successful empty atomic-overwrite
+probe and durable marker before live mutation. After the private marker
+read-back and before marker installation or recovery mutation, it independently
+requires guarded checksum or absence checks for every affected file, manifest
+and active stylesheet, followed by checks of the recovery plan's directory
+inventory. Completed publication and recovery also require the first SFTP
+checksum and absence pass, the public HTTPS checks and the final SFTP pass in
+that order, with the full verified file set covered in both SFTP passes.
+The host requires a fresh read of the durable transaction marker before live
+file checks, then a completed checksum or absence check on the primary channel
+for each live file after the preceding live mutation and before its own
+mutation. It binds verification of a reused active stylesheet to the interval
+after the marker check and before the first live mutation. A newly installed
+active stylesheet must be read back and verified before the next live mutation
+can start, so later public and final SFTP checks cannot replace this gate.
+It requires assets/guides/sections/catalogs
+before the manifest, and exact directory and file cleanup. The successful
+removal of the pending marker and the last removal of the operation lock must
+occur at their proper completion boundaries. Removing the operation lock requires
+a fresh guarded checksum of its authenticated owner payload immediately before
+the protected removal sequence. The pending marker requires the same fresh
+protected read of the exact transaction checksum immediately before removal.
+The host verifies the transaction entry gate before preparation and pre-staging
+reads, including independent recovery authorization of the exact pending marker
+and prior manifest before the restore preflight. The isolated fixtures require
+their initial stylesheet registry absence check during prepare and preflight,
+before the affected-file checks. Each pre-staging file checksum or absence
+check and the independent directory inventory must complete before staging
+begins. After the separate
+post-staging verification, the coordinator must check the pending state,
+the authenticated prior manifest, and the pending state again when authorizing
+the release record. A distinct transaction gate must follow record authorization
+before installing the marker or applying recovery mutations. The final SFTP
+pass requires a fresh authenticated marker check after public verification.
+Before live mutations, after durable marker authorization, stylesheet
+activation independently checks the registry and previous manifest. The
+retirement phase requires its own registry observation and verification of
+the retired immutable stylesheet checksum before registry staging. The
+restore directory inventory must be independently verified after cleanup and
+before public verification, in addition to the final SFTP directory pass.
+After marker removal, stylesheet cleanup requires a fresh lock ownership check,
+pending absence and the expected active manifest before reading the registry.
+These observations must precede the final lock removal.
+The validator also checks effective permissions from the native and protocol
+LSTAT responses: private staging directories `0700`, staged files including the
+operation lock `0644`, and newly created public directories `0755`.
+Renaming requires fresh guarded LSTAT checks of the source and destination
+leaves, with a successful regular-file check for the source and either a
+regular file or NO_SUCH_FILE for the destination. Removing a file requires a
+successful guarded leaf check. The isolated CSS-change fixture starts without
+a retention registry, so the host requires a distinct guarded absence check
+after staging and a complete checksum read-back immediately after registry
+installation, before continuing finalization. For an existing nested directory,
+the initial exact REALPATH must precede the directory LSTAT and repeated
+REALPATH, including directory checks before nested file reads and mutations
+and the independent directory inventory passes. For a missing nested file with an existing
+parent, an absence check includes the parent lookup, separate pre-stat guard,
+NO_SUCH_FILE response and fresh canonical parent guard after the response, all
+on the same channel and within the required boundary. Only the exact historical
+pre-optimization deployment source identified by its SHA-256 predates the
+existing-directory fast path and the added post-absence guard. The final SFTP pass also independently verifies the recovery
+plan's directory inventory on the primary channel after all final file checks
+have completed, including those on peer channels. The launcher retains each measured local
+recovery ZIP in the adjacent `<result.json>.<run-id>.archives/` directory.
+It verifies the ZIP size, SHA-256 and exact member inventory and contents
+against the authenticated fixture, including the saved recovery plan and
+both manifests. Keep this directory with the corresponding JSON result for
+independent read-back verification.
+The benchmark
+matches measured and independently observed SFTP intervals on each serial
+channel, checks open modes and prevents overlap with primary mutations. Final
+checksum and absence observations are tied to native call intervals in the last
+verification pass, after the public HTTPS verification.
+The finalization phases must start after that SFTP verification finishes.
 Issue #149 adds per-phase SFTP, SSH connection, HTTPS and GitHub API timing
 evidence. The operation timings include attempted call counts, exceptions,
 minimum, median, 95th percentile, maximum and summed durations. The elapsed

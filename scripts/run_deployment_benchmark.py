@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -23,8 +24,9 @@ SNAPSHOT_FILES = tuple(f"scripts/{name}" for name in (*CODE_FILES, "benchmark.Do
 
 
 SIZES = (15, 100, 1000)
-NETWORK_PROFILES = {"loopback": (0, 0), "wan-6ms": (3, 50), "wan-20ms": (10, 20)}
-SCALE_SCENARIOS = ("repeat", "single-file", "guide-update", "guide-update-large")
+NETWORK_PROFILES = {"loopback": (0, 0), "wan-6ms": (3, 50), "wan-20ms": (10, 20),
+                    "wan-110ms": (55, 50), "wan-160ms": (80, 50), "wan-180ms": (90, 50)}
+SCALE_SCENARIOS = ("repeat", "single-file", "single-nested-file", "guide-update", "guide-update-large")
 CURRENT_SCENARIOS = ("guide-add", "css", "guide-delete", "interrupted")
 ALL_SCENARIOS = SCALE_SCENARIOS + CURRENT_SCENARIOS
 
@@ -102,6 +104,11 @@ def parse_args(argv=None):
 def requested_run(args):
     return {"requested_commit": args.commit, "requested_sizes": list(args.sizes),
             "requested_scenarios": args.scenarios, "requested_profile": args.profile, "repeats": args.repeats}
+
+
+def recovery_archive_directory(output, run_id):
+    require(isinstance(run_id, str) and re.fullmatch(r"[0-9a-f]{32}", run_id), "Invalid recovery archive run identity")
+    return output.with_name(f"{output.name}.{run_id}.archives")
 
 
 def initial_report(args):
@@ -265,12 +272,14 @@ def verify_result(report, args, identity, dockerfile_hash, build_image):
     plan = benchmark.benchmark_plan(args.sizes, args.scenarios, args.repeats)
     require(report["expected_matrix"] == [list(case) for case in plan], "Worker matrix differs from the host plan")
     benchmark.verify_matrix(report["samples"], plan)
-    profile = report["network_profile"]
-    for key in ("qdisc_before", "qdisc_after"):
-        benchmark.verify_qdisc(args.profile, profile, profile[key])
+    # Independently authenticate the original inputs and reconstruct the full
+    # manifest from the archive, including the metadata and workflow identities.
+    with tempfile.TemporaryDirectory(prefix="deployment-benchmark-verify-source-") as temporary:
+        source = Path(temporary) / "source"
+        inventory, templates, provenance = benchmark.verified_source(args, source)
+        require(report.get("source") == provenance, "Worker source provenance differs from authenticated inputs")
+        payload_sizes = benchmark.verify_source_workloads(report, args, source, inventory, templates)
     for sample in report["samples"]:
-        for key in ("network_qdisc_before", "network_qdisc_after"):
-            benchmark.verify_qdisc(args.profile, profile, sample[key])
         require(sample["publication"]["sftp_bytes"]["content_uploaded"] == sample["expected_content_uploaded"],
                           "Worker upload differs from the verified workload")
         benchmark.verify_sample_metrics(sample)
@@ -346,6 +355,11 @@ def verify_result(report, args, identity, dockerfile_hash, build_image):
             "Worker scalability summary differs from measured samples")
     for sample in report["samples"]:
         benchmark.verify_sample_operation_timings(sample)
+        key = (sample["materials"], sample["scenario"], sample["repeat"])
+        lengths, retained_paths, directories = payload_sizes[key]
+        benchmark.verify_sample_payload_sizes(sample, lengths, retained_paths)
+        benchmark.verify_sample_wire_evidence(sample, directories)
+    benchmark.verify_network_evidence(report, args.profile)
 
 
 def launch(args, report, log_path):
@@ -412,6 +426,11 @@ def launch(args, report, log_path):
                                   "Docker container identity changed during measurement")
                 require(process.returncode == 0 and final["State"]["Status"] == "exited"
                                   and final["State"]["ExitCode"] == 0, "Benchmark container failed")
+                worker_archives = recovery_archive_directory(worker_path, report["worker_run_id"])
+                archives = recovery_archive_directory(args.output, report["benchmark_run_id"])
+                require(worker_archives.is_dir() and not worker_archives.is_symlink()
+                        and not archives.exists() and not archives.is_symlink(), "Invalid recovery archive evidence directory")
+                worker_archives.rename(archives)
                 verify_result(report, args, identity, dockerfile_hash, build_image)
                 report["complete"] = True
             finally:
